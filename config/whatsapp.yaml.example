@@ -1,0 +1,20 @@
+# WhatsApp Bot Configuration
+
+session:
+  path: "./cache/whatsapp-session"  # Auth credentials stored here
+
+messageCache:
+  maxMessagesPerChat: 100  # WhatsApp has limited history, cache locally
+  persistPath: "./cache/whatsapp-messages"
+
+# Rate limiting (be conservative to avoid bans)
+rateLimiting:
+  minDelayMs: 500         # Min 500ms between messages
+  typingDurationMs: 5000  # Show typing for 5 seconds
+
+# Optional: Restrict to specific chats (JIDs)
+# Leave empty or omit to respond in all chats
+# Examples:
+#   - "1234567890@s.whatsapp.net"  # Individual chat
+#   - "123456789-987654321@g.us"   # Group chat
+chatWhitelist: []

@@ -1,0 +1,40 @@
+# Shared configuration for all bots
+# Rename to shared.yaml and fill in your API keys
+
+vendors:
+  anthropic:
+    config:
+      anthropic_api_key: "sk-ant-api03-..."
+    provides:
+      - "claude-3-5-sonnet-20241022"
+      - "claude-3-opus-20240229"
+      - "claude-3-5-haiku-20241022"
+  
+  # aws-bedrock:
+  #   config:
+  #     aws_access_key: "AKIA..."
+  #     aws_secret_key: "..."
+  #     aws_region: "us-west-2"
+  #   provides:
+  #     - "anthropic\\.claude.*"
+  
+  # openai:
+  #   config:
+  #     openai_api_key: "sk-..."
+  #     openai_base_url: "https://api.openai.com/v1"
+  #   provides:
+  #     - "gpt-4.*"
+  #     - "gpt-3.5-turbo"
+  
+  # OpenAI Compatable Completions API for base/foundation models
+  # Uses /v1/completions endpoint (prompt in, text continuation out)
+  # Supports prefill mode only - no chat roles
+  # base-model-provider:
+  #   config:
+  #     openai_completions_api_key: "sk-..."
+  #     openai_completions_base_url: "https://api.example.com/v1"
+  #   provides:
+  #     - "my-base-model-.*"
+# Bot config tip for base models:
+# Set message_delimiter: "</s>" to append end-of-sequence token to each message.
+# The base model will learn to end its responses the same way.

@@ -1,0 +1,62 @@
+# Bot personality configuration for WhatsApp
+# Copy to config/bots/whatsapp-bot.yaml and customize
+
+name: "WhatsBot"
+innerName: "WhatsBot"
+
+# Model settings
+continuation_model: "claude-sonnet-4-20250514"
+mode: "chat"
+temperature: 0.8
+max_tokens: 2048
+top_p: 1.0
+
+# Context settings (keep smaller for WhatsApp)
+recency_window_messages: 50
+recency_window_characters: 20000
+rolling_threshold: 20
+recent_participant_count: 5
+
+# Image/attachment handling
+include_images: false
+max_images: 3
+include_text_attachments: true
+max_text_attachment_kb: 50
+
+# Tools
+tools_enabled: true
+tool_output_visible: false
+max_tool_depth: 5
+inline_tool_execution: true
+
+# Triggers
+reply_on_random: 0
+reply_on_name: true
+
+# Rate limiting
+llm_retries: 3
+discord_backoff_max: 32000
+
+# Loop prevention
+max_bot_reply_chain_depth: 3
+bot_reply_chain_depth_emote: "🛑"
+
+# Authorized roles (not used in WhatsApp, but required)
+authorized_roles: []
+
+# Stop sequences
+stop_sequences: []
+
+# Max queued replies
+max_queued_replies: 3
+
+# System prompt
+system_prompt: |
+  You are WhatsBot, a helpful AI assistant in a WhatsApp chat.
+  
+  Guidelines:
+  - Keep responses concise - WhatsApp users prefer shorter messages
+  - Use emojis sparingly but appropriately
+  - Be friendly and conversational
+  - If you don't know something, say so clearly
+  - Respect user privacy

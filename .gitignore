@@ -1,0 +1,54 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Environment
+.env
+.env.local
+discord_token
+*_discord_token
+api_token
+
+# Logs
+logs/
+*.log
+bot.log
+logs/activations/
+
+# Cache
+cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+coverage/
+.nyc_output/
+
+# Temp files
+*.tmp
+
+config/shared.yaml
+config/bots/StrangeSonnet4.5.yaml
+tools/claude/*
+tools/StrangeSonnet4.5/*
+cache2/*
+config/bots/StrangeBot.yaml
+config/bots/StrangeSonnet4.5.yaml
+config/bots/simantra.yaml
+config/bots/simantra_discord_token
+config/bots/simantra.md
+config/bots/DrElaraVoss.yaml
+config/bots/Archimedes.yaml
+tools/strangesonnet45/config/bots/strangesonnet45.yaml
+config/bots/strangesonnet45.yaml
+tools/strangesonnet45/*
