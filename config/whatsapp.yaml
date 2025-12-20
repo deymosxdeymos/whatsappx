@@ -4,7 +4,7 @@ session:
   path: "./cache/whatsapp-session"  # Auth credentials stored here
 
 messageCache:
-  maxMessagesPerChat: 100  # WhatsApp has limited history, cache locally
+  maxMessagesPerChat: 500  # Increased for history sync
   persistPath: "./cache/whatsapp-messages"
 
 # Rate limiting (be conservative to avoid bans)

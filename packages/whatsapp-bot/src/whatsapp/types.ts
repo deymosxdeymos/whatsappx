@@ -2,6 +2,26 @@
  * WhatsApp-specific types
  */
 
+export interface CachedImage {
+  url: string
+  data: Buffer
+  mediaType: string
+  hash: string
+  width?: number
+  height?: number
+  tokenEstimate?: number
+}
+
+export interface CachedDocument {
+  messageId: string
+  url: string
+  filename: string
+  contentType?: string
+  size: number
+  text: string
+  truncated?: boolean
+}
+
 export interface WhatsAppConfig {
   session: {
     path: string  // Where to store auth credentials
@@ -28,6 +48,8 @@ export interface WhatsAppMessage {
   quotedMessageId?: string
   mediaType?: 'image' | 'video' | 'audio' | 'document'
   mediaUrl?: string
+  // Raw proto message for getMessage callback (required for message decryption)
+  rawMessage?: unknown
 }
 
 /**
@@ -66,32 +88,12 @@ export interface WhatsAppAttachment {
  */
 export interface WhatsAppContext {
   messages: WhatsAppDiscordMessage[]
-  pinnedConfigs: string[]  // From file-based config
+  pinnedConfigs: string[]
   images: CachedImage[]
   documents: CachedDocument[]
-  guildId: string  // chatId
+  guildId: string
   inheritanceInfo?: {
     parentChannelId?: string
     historyOriginChannelId?: string
   }
-}
-
-export interface CachedImage {
-  url: string
-  data: Buffer
-  mediaType: string
-  hash: string
-  width?: number
-  height?: number
-  tokenEstimate?: number
-}
-
-export interface CachedDocument {
-  messageId: string
-  url: string
-  filename: string
-  contentType?: string
-  size: number
-  text: string
-  truncated?: boolean
 }

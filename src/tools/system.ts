@@ -3,7 +3,7 @@
  * Wraps MCP client, plugin tools, and handles JSONL persistence
  */
 
-import { readFileSync, existsSync, mkdirSync, appendFileSync, readdirSync, writeFileSync } from 'fs'
+import { readFileSync, existsSync, mkdirSync, appendFileSync, readdirSync, writeFileSync, unlinkSync } from 'fs'
 import { join } from 'path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
@@ -18,8 +18,8 @@ export class ToolSystem {
   private loadedPlugins: string[] = []
   private loadedPluginObjects = new Map<string, ToolPlugin>()
   private pluginContext: Partial<PluginContext> = {}
-  private pluginContextFactory: any = null  // PluginContextFactory, typed as any to avoid circular import
-  private pluginConfigs: Record<string, any> = {}  // Per-plugin configs
+  private pluginContextFactory: unknown = null  // PluginContextFactory, typed as unknown to avoid circular import
+  private pluginConfigs: Record<string, unknown> = {}  // Per-plugin configs
 
   constructor(private toolCacheDir: string) {}
 
@@ -76,7 +76,7 @@ export class ToolSystem {
   /**
    * Set plugin context factory for creating plugin-specific state contexts
    */
-  setPluginContextFactory(factory: any, pluginConfigs?: Record<string, any>): void {
+  setPluginContextFactory(factory: unknown, pluginConfigs?: Record<string, unknown>): void {
     this.pluginContextFactory = factory
     this.pluginConfigs = pluginConfigs || {}
   }
@@ -134,7 +134,7 @@ export class ToolSystem {
     const serverTools: ToolDefinition[] = response.tools.map((tool) => ({
       name: tool.name,
       description: tool.description || '',
-      inputSchema: tool.inputSchema as any,
+      inputSchema: tool.inputSchema as unknown as Record<string, unknown>,
       serverName: config.name,
     }))
 
@@ -181,7 +181,7 @@ export class ToolSystem {
     botId: string, 
     channelId: string,
     existingMessageIds?: Set<string>
-  ): Promise<Array<{call: ToolCall, result: any}>> {
+  ): Promise<Array<{call: ToolCall, result: unknown}>> {
     const dirPath = join(this.toolCacheDir, botId, channelId)
 
     if (!existsSync(dirPath)) {
@@ -193,7 +193,7 @@ export class ToolSystem {
     const files = await fs.readdir(dirPath)
     const jsonlFiles = files.filter((f) => f.endsWith('.jsonl')).sort()
 
-    const allEntries: Array<{call: ToolCall, result: any}> = []
+    const allEntries: Array<{call: ToolCall, result: unknown}> = []
     let filteredCount = 0
 
     for (const file of jsonlFiles) {
@@ -351,12 +351,12 @@ export class ToolSystem {
       
       // Parse parameters - support both <parameter> and <parameter>
       const paramPattern = /<(antml:)?parameter\s+name="([^"]+)">([^<]*)<\/(antml:)?parameter>/g
-      const input: Record<string, any> = {}
+      const input: Record<string, unknown> = {}
       let paramMatch
       
       while ((paramMatch = paramPattern.exec(invokeContent)) !== null) {
         const paramName = paramMatch[2]!  // Group 2 is the name
-        let paramValue: any = paramMatch[3]!  // Group 3 is the value
+        let paramValue: unknown = paramMatch[3]!  // Group 3 is the value
         
         // Try to parse as JSON, otherwise keep as string
         try {
@@ -558,10 +558,11 @@ export class ToolSystem {
           output: typeof result === 'string' ? result : JSON.stringify(result),
           timestamp: new Date(),
         }
-      } catch (error: any) {
-        const errorMessage = error?.message || error?.toString() || 'Unknown error'
-        logger.error({ 
-          error: { message: errorMessage, stack: error?.stack, name: error?.name },
+      } catch (error: unknown) {
+        const errorData = error as Record<string, unknown>
+        const errorMessage = (errorData?.message as string) || (errorData?.toString?.() as string) || 'Unknown error'
+        logger.error({
+          error: { message: errorMessage, stack: errorData?.stack, name: errorData?.name },
           call 
         }, 'Plugin tool execution failed')
         return {
@@ -742,7 +743,6 @@ export class ToolSystem {
       if (filteredLines.length < lines.length) {
         if (filteredLines.length === 0) {
           // Delete empty file
-          const { unlinkSync } = require('fs')
           unlinkSync(filePath)
         } else {
           writeFileSync(filePath, filteredLines.join('\n') + '\n')

@@ -2,6 +2,9 @@
  * WhatsApp message store - local cache for message history
  * 
  * WhatsApp has limited history access, so we cache messages locally.
+ * 
+ * SECURITY NOTE: Messages are stored in plaintext on disk.
+ * Ensure appropriate filesystem permissions.
  */
 
 import { WhatsAppMessage } from './types.js'
@@ -56,6 +59,15 @@ export class MessageStore {
     return msgs.find(m => m.id === messageId)
   }
 
+  /**
+   * Get raw message content for Baileys getMessage callback
+   * Required for message decryption and poll updates
+   */
+  getRawMessage(chatId: string, messageId: string): unknown | undefined {
+    const msg = this.getMessage(chatId, messageId)
+    return msg?.rawMessage
+  }
+
   deleteMessage(chatId: string, messageId: string): boolean {
     const msgs = this.messages.get(chatId)
     if (!msgs) return false
@@ -89,24 +101,33 @@ export class MessageStore {
         const data = JSON.parse(readFileSync(filePath, 'utf-8'))
         for (const [chatId, messages] of Object.entries(data)) {
           // Convert date strings back to Date objects
-          const converted = (messages as any[]).map(m => ({
-            ...m,
-            timestamp: new Date(m.timestamp)
-          }))
+          const converted = (messages as unknown[]).map(m => {
+            const msg = m as Record<string, unknown>
+            return {
+              ...msg,
+              timestamp: new Date(msg.timestamp as string)
+            } as WhatsAppMessage
+          })
           this.messages.set(chatId, converted)
         }
         console.log(`📦 Loaded ${this.messages.size} chat histories from cache`)
       } catch (e) {
         console.warn('Failed to load message cache:', e)
+        // Continue with empty cache
       }
     }
   }
 
   private persistToDisk(): void {
     const filePath = join(this.persistPath, 'messages.json')
-    mkdirSync(dirname(filePath), { recursive: true })
-    const data = Object.fromEntries(this.messages)
-    writeFileSync(filePath, JSON.stringify(data, null, 2))
+    try {
+      mkdirSync(dirname(filePath), { recursive: true })
+      const data = Object.fromEntries(this.messages)
+      writeFileSync(filePath, JSON.stringify(data, null, 2))
+    } catch (e) {
+      // Log but don't crash - cache loss is acceptable
+      console.warn('Failed to persist message cache:', e)
+    }
   }
 
   flush(): void {

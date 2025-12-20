@@ -1,4 +1,10 @@
 # WhatsApp Bot Configuration
+#
+# SECURITY WARNINGS:
+# 1. Message history is cached in plaintext at persistPath
+# 2. Session credentials are stored at session.path
+# 3. Set restrictive file permissions (chmod 600) on these directories
+# 4. Consider using an encrypted filesystem for sensitive deployments
 
 session:
   path: "./cache/whatsapp-session"  # Auth credentials stored here
@@ -12,9 +18,17 @@ rateLimiting:
   minDelayMs: 500         # Min 500ms between messages
   typingDurationMs: 5000  # Show typing for 5 seconds
 
-# Optional: Restrict to specific chats (JIDs)
-# Leave empty or omit to respond in all chats
+# IMPORTANT: Whitelist chats the bot should respond in
+# Empty list = RESPONDS IN ALL CHATS (risky for shared numbers!)
+# 
+# To find chat IDs:
+# 1. Start the bot with empty whitelist
+# 2. Send a test message in desired chat
+# 3. Check logs for the chat JID
+# 4. Add to whitelist and restart
+#
 # Examples:
-#   - "1234567890@s.whatsapp.net"  # Individual chat
-#   - "123456789-987654321@g.us"   # Group chat
-chatWhitelist: []
+#   - "1234567890@s.whatsapp.net"  # Individual chat (phone@s.whatsapp.net)
+#   - "123456789-987654321@g.us"   # Group chat (id@g.us)
+chatWhitelist:
+  # - "1234567890@s.whatsapp.net"

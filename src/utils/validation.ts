@@ -31,7 +31,7 @@ export function validateEnv(vars: string[]): void {
 /**
  * Validate bot configuration
  */
-export function validateBotConfig(config: any): void {
+export function validateBotConfig(config: Record<string, unknown>): void {
   const required = ['name', 'innerName', 'continuation_model']
   const missing = required.filter((field) => !config[field])
   if (missing.length > 0) {

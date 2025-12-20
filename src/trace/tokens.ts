@@ -24,7 +24,7 @@ export function estimateTokens(text: string): number {
 export function estimateBlockTokens(block: ContentBlock): number {
   switch (block.type) {
     case 'text':
-      return estimateTokens((block as any).text || '')
+      return estimateTokens((block as unknown as Record<string, unknown>).text as string || '')
     
     case 'image':
       // Images are roughly 1000-2000 tokens depending on size
@@ -33,12 +33,12 @@ export function estimateBlockTokens(block: ContentBlock): number {
       return 1000
     
     case 'tool_use':
-      const toolBlock = block as any
-      return estimateTokens(toolBlock.name || '') + 
+      const toolBlock = block as unknown as Record<string, unknown>
+      return estimateTokens((toolBlock.name as string) || '') + 
              estimateTokens(JSON.stringify(toolBlock.input || {}))
     
     case 'tool_result':
-      const resultBlock = block as any
+      const resultBlock = block as unknown as Record<string, unknown>
       const content = typeof resultBlock.content === 'string'
         ? resultBlock.content
         : JSON.stringify(resultBlock.content || '')
@@ -85,7 +85,7 @@ export function estimateSystemTokens(systemPrompt?: string): number {
 export function extractTextContent(msg: ParticipantMessage): string {
   return msg.content
     .filter(b => b.type === 'text')
-    .map(b => (b as any).text || '')
+    .map(b => (b as unknown as Record<string, unknown>).text as string || '')
     .join(' ')
 }
 

@@ -1,15 +1,18 @@
 {
-  "name": "chapter3",
+  "name": "chapterx",
   "version": "0.1.0",
-  "description": "Discord chat bot framework with multi-LLM support and MCP integration",
+  "private": true,
+  "description": "Discord/WhatsApp chat bot framework with multi-LLM support and MCP integration",
   "type": "module",
-  "main": "dist/main.js",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "dev": "tsx src/main.ts",
-    "dev:whatsapp": "tsx src/whatsapp-main.ts",
-    "build": "tsc",
+    "dev:whatsapp": "npm run dev -w @chapterx/whatsapp-bot",
+    "build": "tsc && npm run build -w @chapterx/whatsapp-bot",
     "start": "node dist/main.js",
-    "start:whatsapp": "node dist/whatsapp-main.js",
+    "start:whatsapp": "npm run start -w @chapterx/whatsapp-bot",
     "lint": "eslint src/**/*.ts",
     "format": "prettier --write src/**/*.ts",
     "test": "vitest",

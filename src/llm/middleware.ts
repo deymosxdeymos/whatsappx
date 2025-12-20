@@ -29,14 +29,14 @@ export interface ProviderRequest {
   max_tokens: number
   top_p: number
   stop_sequences?: string[]
-  tools?: any[]
+  tools?: Record<string, unknown>[]
   presence_penalty?: number
   frequency_penalty?: number
 }
 
 export interface ProviderMessage {
   role: 'system' | 'user' | 'assistant'
-  content: string | any[]
+  content: string | Record<string, unknown>[]
 }
 
 export class LLMMiddleware {
@@ -79,8 +79,8 @@ export class LLMMiddleware {
     // Transform to provider format based on mode
     const providerRequest =
       request.config.mode === 'prefill'
-        ? this.transformToPrefill(request, provider)
-        : this.transformToChat(request, provider)
+        ? this.transformToPrefill(request)
+        : this.transformToChat(request)
 
     // Execute with retries
     const completion = await retryLLM(
@@ -109,7 +109,7 @@ export class LLMMiddleware {
     throw new LLMError(`No provider found for model: ${modelName}`)
   }
 
-  private transformToPrefill(request: LLMRequest, _provider: LLMProvider): ProviderRequest {
+  private transformToPrefill(request: LLMRequest): ProviderRequest {
     // Build conversation, splitting messages with images into user turns
     const messages: ProviderMessage[] = []
     const botName = request.config.botInnerName
@@ -131,7 +131,7 @@ export class LLMMiddleware {
     
     // Add system prompt if present (with cache_control for prompt caching if enabled)
     if (request.system_prompt) {
-      const systemContent: any = { 
+      const systemContent: Record<string, unknown> = { 
         type: 'text', 
         text: request.system_prompt,
       }
@@ -151,7 +151,7 @@ export class LLMMiddleware {
         role: 'user',
         content: '[conversation begins]',
       })
-      const prefixContent: any = { 
+      const prefixContent: Record<string, unknown> = { 
         type: 'text', 
         text: request.context_prefix,
       }
@@ -187,7 +187,7 @@ export class LLMMiddleware {
         }
         
         // Add message with image as user turn
-        const userContent: any[] = []
+        const userContent: Record<string, unknown>[] = []
         if (formatted.text) {
           userContent.push({type: 'text', text: `${msg.participant}: ${formatted.text}`})
         }
@@ -212,7 +212,7 @@ export class LLMMiddleware {
         // Flush everything before this message WITH cache_control (if caching enabled)
         if (currentConversation.length > 0) {
           const content = currentConversation.map(e => e.text).join(joiner)
-          const contentBlock: any = { type: 'text', text: content }
+          const contentBlock: Record<string, unknown> = { type: 'text', text: content }
           if (promptCachingEnabled) {
             contentBlock.cache_control = { type: 'ephemeral' }
           }
@@ -304,7 +304,7 @@ export class LLMMiddleware {
     }
   }
 
-  private transformToChat(request: LLMRequest, _provider: LLMProvider): ProviderRequest {
+  private transformToChat(request: LLMRequest): ProviderRequest {
     const messages: ProviderMessage[] = []
     const botInnerName = request.config.botInnerName
     // Use Discord username for message matching (identifies bot's own messages accurately)
@@ -367,9 +367,9 @@ export class LLMMiddleware {
           userMsg.content = `${userMsg.content}:\n${botInnerName}:`
         } else if (Array.isArray(userMsg.content)) {
           // Find last text block and append
-          const lastTextIdx = userMsg.content.map((c: any) => c.type).lastIndexOf('text')
+          const lastTextIdx = userMsg.content.map((c: unknown) => (c as Record<string, unknown>).type).lastIndexOf('text')
           if (lastTextIdx >= 0) {
-            (userMsg.content[lastTextIdx] as any).text += `:\n${botInnerName}:`
+            ((userMsg.content[lastTextIdx]) as Record<string, unknown>).text = ((userMsg.content[lastTextIdx] as Record<string, unknown>).text as string) + `:\n${botInnerName}:`
           }
         }
       }
@@ -390,7 +390,7 @@ export class LLMMiddleware {
 
   private mergeToUserMessage(messages: ParticipantMessage[]): ProviderMessage {
     const parts: string[] = []
-    const images: any[] = []
+    const images: Record<string, unknown>[] = []
 
     for (const msg of messages) {
       const text = this.extractText(msg.content)
@@ -407,15 +407,16 @@ export class LLMMiddleware {
 
     // If there are images, return content as array of blocks
     if (images.length > 0) {
-      const content: any[] = []
+      const content: Record<string, unknown>[] = []
       // Add text first
       if (parts.length > 0) {
         content.push({ type: 'text', text: parts.join('\n') })
       }
       // Add images, stripping tokenEstimate (Anthropic API doesn't allow extra fields)
       for (const img of images) {
-        const { tokenEstimate, ...cleanImage } = img as any
-        content.push(cleanImage)
+        const img2 = img as unknown as Record<string, unknown> & { tokenEstimate?: number }
+        delete img2.tokenEstimate
+        content.push(img2)
       }
       return {
         role: 'user',
@@ -430,24 +431,25 @@ export class LLMMiddleware {
     }
   }
 
-  private formatContentForPrefill(content: ContentBlock[], participant: string): {text: string, images: any[]} {
+  private formatContentForPrefill(content: ContentBlock[], participant: string): {text: string, images: Record<string, unknown>[]} {
     const parts: string[] = []
-    const images: any[] = []
+    const images: Record<string, unknown>[] = []
 
     for (const block of content) {
       if (block.type === 'text') {
-        parts.push((block as any).text)
+        parts.push((block as unknown as Record<string, unknown>).text as string)
       } else if (block.type === 'image') {
         // Images are handled separately - will be added as content blocks in Anthropic format
         // Strip tokenEstimate (Anthropic API doesn't allow extra fields)
-        const { tokenEstimate, ...cleanImage } = block as any
-        images.push(cleanImage)
+        const block2 = block as unknown as Record<string, unknown> & { tokenEstimate?: number }
+        delete block2.tokenEstimate
+        images.push(block2)
       } else if (block.type === 'tool_use') {
-        const toolUse = block as any
+        const toolUse = block as unknown as Record<string, unknown>
         // Format as: Name>[toolname]: {json}
         parts.push(`${participant}>[${toolUse.name}]: ${JSON.stringify(toolUse.input)}`)
       } else if (block.type === 'tool_result') {
-        const toolResult = block as any
+        const toolResult = block as unknown as Record<string, unknown>
         const resultText = typeof toolResult.content === 'string' 
           ? toolResult.content 
           : JSON.stringify(toolResult.content)
@@ -481,7 +483,7 @@ export class LLMMiddleware {
   private static readonly FUNC_CALLS_OPEN_EX = '<' + 'function_calls>'
   private static readonly FUNC_CALLS_CLOSE_EX = '</' + 'function_calls>'
 
-  private formatToolsForPrefill(tools: any[]): string {
+  private formatToolsForPrefill(tools: Record<string, unknown>[]): string {
     // Format each tool as JSON inside <function> tags (Anthropic's actual format)
     const formatted = tools.map((tool) => {
       const toolDef = {
@@ -508,4 +510,3 @@ ${instruction}`
   }
   
 }
-

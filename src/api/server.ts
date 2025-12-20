@@ -7,6 +7,15 @@ import express, { Request, Response, NextFunction } from 'express'
 import { DiscordConnector } from '../discord/connector.js'
 import { logger } from '../utils/logger.js'
 
+// Helper to extract error info from unknown catch values
+function getErrorInfo(error: unknown): { message: string; code?: number } {
+  if (error instanceof Error) {
+    const discordError = error as Error & { code?: number }
+    return { message: discordError.message, code: discordError.code }
+  }
+  return { message: String(error) }
+}
+
 export interface ApiConfig {
   port: number
   bearerToken: string
@@ -60,7 +69,7 @@ export interface MessageExportResponse {
 
 export class ApiServer {
   private app = express()
-  private server: any = null
+  private server: unknown = null
 
   constructor(
     private config: ApiConfig,
@@ -130,32 +139,33 @@ export class ApiServer {
 
         const result = await this.exportMessages(body)
         res.json(result)
-      } catch (error: any) {
+      } catch (error: unknown) {
+        const err = getErrorInfo(error)
         logger.error({ error, body: req.body }, 'API error in /api/messages/export')
         
         // Map known errors to appropriate status codes
-        if (error.message?.includes('Invalid Discord message URL')) {
+        if (err.message?.includes('Invalid Discord message URL')) {
           res.status(400).json({ 
             error: 'Bad Request',
-            message: error.message,
+            message: err.message,
             details: 'Expected format: https://discord.com/channels/GUILD_ID/CHANNEL_ID/MESSAGE_ID'
           })
-        } else if (error.message?.includes('not found') || error.message?.includes('Unknown Message')) {
+        } else if (err.message?.includes('not found') || err.message?.includes('Unknown Message')) {
           res.status(404).json({ 
             error: 'Not Found',
-            message: error.message,
+            message: err.message,
             details: 'The bot cannot access this channel/message. Check bot permissions.'
           })
-        } else if (error.message?.includes('not accessible') || error.message?.includes('Missing Access')) {
+        } else if (err.message?.includes('not accessible') || err.message?.includes('Missing Access')) {
           res.status(403).json({ 
             error: 'Forbidden',
-            message: error.message,
+            message: err.message,
             details: 'The bot does not have permission to access this channel.'
           })
         } else {
           res.status(500).json({ 
             error: 'Internal Server Error',
-            message: error.message || 'An unexpected error occurred'
+            message: err.message || 'An unexpected error occurred'
           })
         }
       }
@@ -176,10 +186,11 @@ export class ApiServer {
         const guildId = req.query.guildId as string | undefined
         const userInfo = await this.getUserInfo(userId, guildId)
         res.json(userInfo)
-      } catch (error: any) {
+      } catch (error: unknown) {
+        const err = getErrorInfo(error)
         logger.error({ error, userId: req.params.userId }, 'API error in /api/users/:userId')
         
-        if (error.message?.includes('not found') || error.message?.includes('Unknown User')) {
+        if (err.message?.includes('not found') || err.message?.includes('Unknown User')) {
           res.status(404).json({ 
             error: 'Not Found',
             message: `User ${req.params.userId} not found`,
@@ -188,7 +199,7 @@ export class ApiServer {
         } else {
           res.status(500).json({ 
             error: 'Internal Server Error',
-            message: error.message || 'Failed to fetch user info'
+            message: err.message || 'Failed to fetch user info'
           })
         }
       }
@@ -218,18 +229,19 @@ export class ApiServer {
         }
 
         res.json({ avatarUrl })
-      } catch (error: any) {
+      } catch (error: unknown) {
+        const err = getErrorInfo(error)
         logger.error({ error, userId: req.params.userId }, 'API error in /api/users/:userId/avatar')
         
-        if (error.message?.includes('Unknown User')) {
+        if (err.message?.includes('Unknown User')) {
           res.status(404).json({ 
             error: 'Not Found',
-            message: error.message
+            message: err.message
           })
         } else {
           res.status(500).json({ 
             error: 'Internal Server Error',
-            message: error.message || 'Failed to fetch user avatar'
+            message: err.message || 'Failed to fetch user avatar'
           })
         }
       }
@@ -268,15 +280,16 @@ export class ApiServer {
         targetMessageId: lastMessageId,  // Start from the 'last' URL
         firstMessageId,  // Stop at 'first' URL if provided
       })
-    } catch (error: any) {
-      if (error.code === 50001) {
+    } catch (error: unknown) {
+      const err = getErrorInfo(error)
+      if (err.code === 50001) {
         throw new Error(`Missing Access: Bot does not have permission to view channel ${channelId}`)
-      } else if (error.code === 10003) {
+      } else if (err.code === 10003) {
         throw new Error(`Channel ${channelId} not found or bot is not a member of this guild`)
-      } else if (error.code === 10008) {
+      } else if (err.code === 10008) {
         throw new Error(`Unknown Message: Message not found in channel ${channelId}`)
       }
-      throw new Error(`Failed to fetch messages: ${error.message}`)
+      throw new Error(`Failed to fetch messages: ${err.message}`)
     }
     
     let messages = context.messages
@@ -324,7 +337,7 @@ export class ApiServer {
     messages = this.mergeConsecutiveBotMessages(messages)
 
     // Transform to export format (from DiscordMessage to API format)
-    const exportedMessages = messages.map((msg: any) => ({
+    const exportedMessages = messages.map((msg: unknown) => ({
       id: msg.id,
       author: {
         id: msg.author.id,
@@ -336,7 +349,7 @@ export class ApiServer {
       content: msg.content,
       timestamp: msg.timestamp.toISOString(),
       reactions: msg.reactions || [],
-      attachments: msg.attachments.map((att: any) => {
+      attachments: msg.attachments.map((att: unknown) => {
         const cached = imageCache.get(att.url)
         return {
           id: att.id,
@@ -364,18 +377,19 @@ export class ApiServer {
     }
   }
 
-  private async getUserInfo(userId: string, guildId?: string): Promise<any> {
-    const client = (this.connector as any).client
+  private async getUserInfo(userId: string, guildId?: string): Promise<unknown> {
+    const client = (this.connector as unknown).client
     
     // Fetch user from Discord
     let user
     try {
       user = await client.users.fetch(userId)
-    } catch (error: any) {
-      if (error.code === 10013) {
+    } catch (error: unknown) {
+      const err = getErrorInfo(error)
+      if (err.code === 10013) {
         throw new Error(`Unknown User: User ${userId} not found`)
       }
-      throw new Error(`Failed to fetch user: ${error.message}`)
+      throw new Error(`Failed to fetch user: ${err.message}`)
     }
     
     if (!user) {
@@ -391,12 +405,13 @@ export class ApiServer {
         const guild = await client.guilds.fetch(guildId)
         const member = await guild.members.fetch(userId)
         displayName = member.displayName || user.username
-        roles = member.roles.cache.map((r: any) => r.name).filter((n: string) => n !== '@everyone')
-      } catch (error: any) {
+        roles = member.roles.cache.map((r: unknown) => r.name).filter((n: unknown) => n !== '@everyone')
+      } catch (error: unknown) {
+        const err = getErrorInfo(error)
         logger.warn({ error, userId, guildId }, 'Failed to fetch guild member info')
-        if (error.code === 10004) {
+        if (err.code === 10004) {
           throw new Error(`Guild ${guildId} not found or bot is not a member`)
-        } else if (error.code === 10007) {
+        } else if (err.code === 10007) {
           throw new Error(`User ${userId} is not a member of guild ${guildId}`)
         }
         // Don't throw for guild fetch failures - just use global info
@@ -416,7 +431,7 @@ export class ApiServer {
   }
 
   private async getUserAvatar(userId: string, size: number = 128): Promise<string | null> {
-    const client = (this.connector as any).client
+    const client = (this.connector as unknown).client
     
     try {
       const user = await client.users.fetch(userId)
@@ -425,8 +440,9 @@ export class ApiServer {
       }
 
       return user.displayAvatarURL({ size, extension: 'png' })
-    } catch (error: any) {
-      if (error.code === 10013) {
+    } catch (error: unknown) {
+      const err = getErrorInfo(error)
+      if (err.code === 10013) {
         throw new Error(`Unknown User: User ${userId} not found`)
       }
       logger.warn({ error, userId }, 'Failed to fetch user avatar')
@@ -434,7 +450,7 @@ export class ApiServer {
     }
   }
 
-  private applyRecencyWindow(messages: any[], window: { messages?: number, characters?: number }): any[] {
+  private applyRecencyWindow(messages: unknown[], window: Record<string, unknown>): unknown[] {
     let result = messages
 
     // Apply message limit
@@ -444,12 +460,12 @@ export class ApiServer {
 
     // Apply character limit
     if (window.characters) {
-      const kept: any[] = []
+      const kept: unknown[] = []
       let charCount = 0
 
       // Work backwards from most recent
       for (let i = result.length - 1; i >= 0; i--) {
-        const msg = result[i] as any
+        const msg = result[i] as unknown
         if (!msg) continue
         
         const msgLength = (msg.content || '').length
@@ -472,11 +488,11 @@ export class ApiServer {
    * Merge consecutive messages from the same bot into a single message
    * This helps with bots that split responses across multiple Discord messages
    */
-  private mergeConsecutiveBotMessages(messages: any[]): any[] {
+  private mergeConsecutiveBotMessages(messages: unknown[]): unknown[] {
     if (messages.length === 0) return messages
 
-    const merged: any[] = []
-    let current: any = null
+    const merged: unknown[] = []
+    let current: unknown = null
 
     for (const msg of messages) {
       // Only merge bot messages
@@ -500,7 +516,7 @@ export class ApiServer {
         // Merge attachments
         current.attachments = [...(current.attachments || []), ...(msg.attachments || [])]
         // Merge reactions (dedupe by emoji)
-        const existingEmojis = new Set((current.reactions || []).map((r: any) => r.emoji))
+        const existingEmojis = new Set((current.reactions || []).map((r: unknown) => (r as Record<string, unknown>).emoji))
         for (const reaction of (msg.reactions || [])) {
           if (!existingEmojis.has(reaction.emoji)) {
             current.reactions = current.reactions || []

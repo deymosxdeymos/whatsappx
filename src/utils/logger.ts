@@ -56,20 +56,20 @@ const activationLoggers = new Map<string, { logger: pino.Logger, stream: NodeJS.
  * Main logger - routes to console + file + trace (if active)
  */
 export const logger = new Proxy(baseLogger, {
-  get(target, prop: string) {
+  get(target: unknown, prop: string) {
     if (['trace', 'debug', 'info', 'warn', 'error', 'fatal'].includes(prop)) {
-      return (...args: any[]) => {
+      return (...args: unknown[]) => {
         // Log to console
-        (target as any)[prop](...args)
+        (target as Record<string, unknown>)[prop](...args)
         
         // Log to file - check async context first
         const context = activationContext.getStore()
         if (context?.logger) {
           // Inside activation - log to activation file
-          (context.logger as any)[prop](...args)
+          (context.logger as Record<string, unknown>)[prop](...args)
         } else {
           // Outside activation - log to general file
-          (generalFileLogger as any)[prop](...args)
+          (generalFileLogger as Record<string, unknown>)[prop](...args)
         }
         
         // Also capture to trace if we're inside an activation
@@ -91,7 +91,7 @@ export const logger = new Proxy(baseLogger, {
         }
       }
     }
-    return (target as any)[prop]
+    return (target as Record<string, unknown>)[prop]
   }
 })
 
@@ -138,8 +138,10 @@ export async function withActivationLogging<T>(
 /**
  * Legacy functions for backward compatibility (now no-ops since we use withActivationLogging)
  */
-export function startActivationLogging(_channelId: string, _messageId: string): void {
+export function startActivationLogging(channelId: string, messageId: string): void {
   // No-op - using withActivationLogging instead
+  void channelId
+  void messageId
 }
 
 export function stopActivationLogging(): void {
@@ -149,7 +151,7 @@ export function stopActivationLogging(): void {
 /**
  * Create a child logger with additional context
  */
-export function createLogger(context: Record<string, any>) {
+export function createLogger(context: Record<string, unknown>) {
   return logger.child(context)
 }
 

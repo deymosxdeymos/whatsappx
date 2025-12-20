@@ -37,7 +37,7 @@ import { ContextInjection } from '../tools/plugins/types.js'
 
 export interface BuildContextParams {
   discordContext: DiscordContext
-  toolCacheWithResults: Array<{call: ToolCall, result: any}>
+  toolCacheWithResults: Array<{call: ToolCall, result: unknown}>
   lastCacheMarker: string | null
   messagesSinceRoll: number
   config: BotConfig
@@ -160,7 +160,7 @@ export class ContextBuilder {
     }
 
     // 6. Determine cache marker
-    const cacheMarker = this.determineCacheMarker(messages, lastCacheMarker, didTruncate, config.rolling_threshold)
+    const cacheMarker = this.determineCacheMarker(messages, lastCacheMarker, didTruncate)
 
     // Apply cache marker to appropriate message
     if (cacheMarker) {
@@ -227,7 +227,7 @@ export class ContextBuilder {
   private buildTraceInfo(
     finalMessages: ParticipantMessage[],
     _discordContext: DiscordContext,
-    toolCacheWithResults: Array<{call: ToolCall, result: any}>,
+    toolCacheWithResults: Array<{call: ToolCall, result: unknown}>,
     config: BotConfig,
     metadata: {
       originalMessageCount: number
@@ -268,7 +268,7 @@ export class ContextBuilder {
           imageCount++
           totalImages++
           // Add image detail with actual token estimate
-          const imgBlock = block as any
+          const imgBlock = block as unknown
           imageDetails.push({
             discordMessageId: msg.messageId || '',
             url: 'embedded',  // Base64 embedded
@@ -317,7 +317,7 @@ export class ContextBuilder {
         // Check for images and use actual token estimates
         for (const block of msg.content) {
           if (block.type === 'image') {
-            const imgBlock = block as any
+            const imgBlock = block as unknown
             const estimate = imgBlock.tokenEstimate || 1000  // Fallback to 1000 if no estimate
             imageTokens += estimate
           }
@@ -325,7 +325,7 @@ export class ContextBuilder {
         // Subtract image tokens from message tokens (they're counted separately)
         const imgTokensInMsg = msg.content
           .filter(b => b.type === 'image')
-          .reduce((sum, b) => sum + ((b as any).tokenEstimate || 1000), 0)
+          .reduce((sum, b) => sum + ((b as unknown).tokenEstimate || 1000), 0)
         messageTokens += msgTokens - imgTokensInMsg
       }
     }
@@ -444,9 +444,9 @@ export class ContextBuilder {
     for (const msg of messages) {
       for (const block of msg.content) {
         if (block.type === 'text') {
-          totalChars += (block as any).text.length
+          totalChars += (block as unknown).text.length
         } else if (block.type === 'tool_result') {
-          const toolBlock = block as any
+          const toolBlock = block as unknown
           const content = typeof toolBlock.content === 'string' 
             ? toolBlock.content 
             : JSON.stringify(toolBlock.content)
@@ -535,9 +535,9 @@ export class ContextBuilder {
       
       for (const block of msg.content) {
         if (block.type === 'text') {
-          msgSize += (block as any).text.length
+          msgSize += (block as unknown).text.length
         } else if (block.type === 'tool_result') {
-          const toolBlock = block as any
+          const toolBlock = block as unknown
           const content = typeof toolBlock.content === 'string' 
             ? toolBlock.content 
             : JSON.stringify(toolBlock.content)
@@ -573,8 +573,7 @@ export class ContextBuilder {
   private determineCacheMarker(
     messages: DiscordMessage[],
     lastMarker: string | null,
-    didRoll: boolean,
-    _rollingThreshold: number = 50
+    didRoll: boolean
   ): string | null {
     if (messages.length === 0) {
       return null
@@ -750,7 +749,7 @@ export class ContextBuilder {
                   media_type: mediaType,  // Anthropic API uses snake_case
                 },
                 tokenEstimate,  // For accurate context size calculation
-              } as any)
+              } as unknown)
               
               logger.debug({ 
                 messageId: msg.id, 
@@ -904,7 +903,7 @@ export class ContextBuilder {
   }
 
   private formatToolUseWithResults(
-    toolCacheWithResults: Array<{call: ToolCall, result: any}>, 
+    toolCacheWithResults: Array<{call: ToolCall, result: unknown}>, 
     botName: string
   ): ParticipantMessage[] {
     const messages: ParticipantMessage[] = []
@@ -946,7 +945,7 @@ export class ContextBuilder {
    * Tool results are attributed to System, not the bot
    */
   formatToolResults(
-    toolCalls: Array<{ call: ToolCall; result: any }>
+    toolCalls: Array<{ call: ToolCall; result: unknown }>
   ): ParticipantMessage[] {
     const messages: ParticipantMessage[] = []
 
@@ -1062,7 +1061,7 @@ export class ContextBuilder {
         msg.content = [{ type: 'text', text: completion.text }]
         logger.debug({ 
           messageId: msg.messageId, 
-          originalLength: msg.content[0]?.type === 'text' ? (msg.content[0] as any).text?.length : 0,
+          originalLength: msg.content[0]?.type === 'text' ? (msg.content[0] as unknown).text?.length : 0,
           newLength: completion.text.length 
         }, 'Injected full completion into bot message (legacy)')
       } else if (msg.messageId && msg.participant === botName) {
@@ -1116,7 +1115,7 @@ export class ContextBuilder {
       }
       
       const activationId = messageToActivationId.get(msg.messageId)!
-      let mergedContent = msg.content[0]?.type === 'text' ? (msg.content[0] as any).text : ''
+      let mergedContent = msg.content[0]?.type === 'text' ? (msg.content[0] as unknown).text : ''
       let mergeCount = 0
       
       // Look ahead for consecutive messages from same activation
@@ -1132,7 +1131,7 @@ export class ContextBuilder {
         }
         
         // Merge this message's content (context chunk) into the first
-        const nextContent = nextMsg.content[0]?.type === 'text' ? (nextMsg.content[0] as any).text : ''
+        const nextContent = nextMsg.content[0]?.type === 'text' ? (nextMsg.content[0] as unknown).text : ''
         if (nextContent) {
           mergedContent += nextContent  // Concatenate context chunks
         }
@@ -1397,4 +1396,3 @@ export class ContextBuilder {
     }
   }
 }
-

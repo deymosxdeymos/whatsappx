@@ -218,7 +218,7 @@ export class DiscordConnector {
         logger.debug('Skipping parent context fetch - .history cleared context')
       } else if (channel.isThread()) {
         startProfile('threadParentFetch')
-        const thread = channel as any  // Discord.js ThreadChannel
+        const thread = channel as unknown as Record<string, unknown>  // Discord.js ThreadChannel
         const parentChannel = thread.parent as TextChannel
         const threadStartMessageId = thread.id  // Thread ID is the same as the message ID that started it
         
@@ -385,7 +385,7 @@ export class DiscordConnector {
       // Build inheritance info for plugin state
       const inheritanceInfo: DiscordContext['inheritanceInfo'] = {}
       if (channel.isThread()) {
-        const thread = channel as any
+        const thread = channel as unknown as Record<string, unknown>
         inheritanceInfo.parentChannelId = thread.parentId
       }
       if (this.lastHistoryOriginChannelId) {
@@ -481,7 +481,7 @@ export class DiscordConnector {
     
     while (results.length < maxMessages && !foundHistory) {
       // Fetch a batch
-      const fetchOptions: any = { limit: Math.min(batchSize, maxMessages - results.length) }
+      const fetchOptions: Record<string, unknown> = { limit: Math.min(batchSize, maxMessages - results.length) }
       if (currentBefore) {
         fetchOptions.before = currentBefore
       }
@@ -494,7 +494,7 @@ export class DiscordConnector {
         isFirstBatch
       }, 'Fetching batch in while loop')
 
-      const fetched = await channel.messages.fetch(fetchOptions) as any
+      const fetched = (await channel.messages.fetch(fetchOptions)) as unknown as Record<string, unknown>
       
       logger.debug({ fetchedSize: fetched?.size || 0 }, 'Batch fetched')
       
@@ -523,7 +523,7 @@ export class DiscordConnector {
 
       // Process each message in batch
       for (const msg of batchMessages) {
-        const message = msg as any
+        const message = msg as unknown as Record<string, unknown>
 
         /*logger.debug({ 
           messageId: message.id, 
@@ -548,7 +548,7 @@ export class DiscordConnector {
           if (authorizedRoles && authorizedRoles.length > 0) {
             const member = message.member
             if (member) {
-              const memberRoles = member.roles.cache.map((r: any) => r.name)
+              const memberRoles = member.roles.cache.map((r: unknown) => (r as Record<string, unknown>).name)
               authorized = authorizedRoles.some((role: string) => memberRoles.includes(role))
             } else {
               authorized = false
@@ -619,7 +619,7 @@ export class DiscordConnector {
                 results.push(...historicalMessages)
                 
                 // Store newer messages to append after we collect batch-after-history
-                ;(this as any)._pendingNewerMessages = newerMessages
+                ;(this as unknown as Record<string, unknown>)._pendingNewerMessages = newerMessages
                 
                 // Clear batchResults - we don't want messages BEFORE .history
                 // Only keep messages AFTER .history in the current channel
@@ -652,8 +652,8 @@ export class DiscordConnector {
         results.push(...batchResults)
         
         // Append previously collected newer messages (batches processed before finding .history)
-        const newerMessages = (this as any)._pendingNewerMessages || []
-        delete (this as any)._pendingNewerMessages
+        const newerMessages = ((this as unknown as Record<string, unknown>)._pendingNewerMessages as unknown[]) || []
+        delete (this as unknown as Record<string, unknown>)._pendingNewerMessages
         
         if (newerMessages.length > 0) {
           results.push(...newerMessages)
@@ -681,7 +681,7 @@ export class DiscordConnector {
       }
 
       // Move to next batch (oldest message in current batch)
-      const oldestMsg = batchMessages[0] as any
+      const oldestMsg = batchMessages[0] as unknown as Record<string, unknown>
       if (!oldestMsg) break
       currentBefore = oldestMsg.id
     }
@@ -783,7 +783,7 @@ export class DiscordConnector {
    */
   async getParentChannelId(channelId: string): Promise<string | undefined> {
     try {
-      const channel: any = await this.client.channels.fetch(channelId)
+      const channel: unknown = await this.client.channels.fetch(channelId)
       if (channel?.isThread?.()) {
         return channel.parentId || undefined
       }
@@ -892,7 +892,7 @@ export class DiscordConnector {
 
       for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i]!
-        const options: any = {}
+        const options: Record<string, unknown> = {}
         
         // First chunk replies to the triggering message
         if (i === 0 && replyToMessageId) {
@@ -900,9 +900,10 @@ export class DiscordConnector {
             options.reply = { messageReference: replyToMessageId }
             const sent = await channel.send({ content: chunk, ...options })
             messageIds.push(sent.id)
-          } catch (error: any) {
+          } catch (error: unknown) {
             // If reply fails (message deleted), send without reply
-            if (error.code === 10008 || error.message?.includes('Unknown message')) {
+            const err = error as Record<string, unknown>
+            if (err.code === 10008 || (err.message as string)?.includes('Unknown message')) {
               logger.warn({ replyToMessageId, channelId }, 'Reply target deleted, sending without reply')
               const sent = await channel.send({ content: chunk })
               messageIds.push(sent.id)
@@ -941,7 +942,7 @@ export class DiscordConnector {
       // Resolve <@username> mentions to <@USER_ID> format
       const resolvedContent = await this.resolveMentions(content, channelId)
 
-      const options: any = {
+      const options: Record<string, unknown> = {
         content: resolvedContent,
         files: [{
           name: attachment.name,
@@ -955,9 +956,10 @@ export class DiscordConnector {
           const sent = await channel.send(options)
           logger.debug({ channelId, attachmentName: attachment.name, replyTo: replyToMessageId }, 'Sent message with attachment')
           return [sent.id]
-        } catch (error: any) {
+        } catch (error: unknown) {
           // If reply fails (message deleted), send without reply
-          if (error.code === 10008 || error.message?.includes('Unknown message')) {
+          const err = error as Record<string, unknown>
+          if (err.code === 10008 || (err.message as string)?.includes('Unknown message')) {
             logger.warn({ replyToMessageId, channelId }, 'Reply target deleted, sending without reply')
             delete options.reply
             const sent = await channel.send(options)
@@ -993,8 +995,8 @@ export class DiscordConnector {
 
       try {
       // Get or create webhook for this channel
-        const webhooks = await (channel as any).fetchWebhooks()
-      let webhook = webhooks.find((wh: any) => wh.name === 'Chapter3-Tools')
+        const webhooks = await (channel as unknown as Record<string, unknown>).fetchWebhooks()
+      let webhook = webhooks.find((wh: unknown) => (wh as Record<string, unknown>).name === 'Chapter3-Tools')
 
       if (!webhook) {
         webhook = await channel.createWebhook({
@@ -1012,7 +1014,7 @@ export class DiscordConnector {
       })
 
       logger.debug({ channelId, username }, 'Sent webhook message')
-      } catch (error: any) {
+      } catch (error: unknown) {
         // Threads and some channel types don't support webhooks
         // Fall back to regular message
         logger.warn({ channelId, error: error.message }, 'Webhook failed, falling back to regular message')
@@ -1092,7 +1094,7 @@ export class DiscordConnector {
         
         await message.delete()
         logger.info({ channelId, messageId, author: message.author?.username }, 'Successfully deleted m command message')
-      } catch (error: any) {
+      } catch (error: unknown) {
         logger.error({ 
           error: error.message, 
           code: error.code,
@@ -1110,7 +1112,7 @@ export class DiscordConnector {
    * Consecutive messages from the same bot author count as one logical message.
    * Returns the number of logical bot message groups leading up to this message.
    */
-  async getBotReplyChainDepth(channelId: string, message: any): Promise<number> {
+  async getBotReplyChainDepth(channelId: string, message: unknown): Promise<number> {
     let depth = 0
     let currentMessage = message
     let lastBotAuthorId: string | null = null
@@ -1427,7 +1429,7 @@ export class DiscordConnector {
             const metadata = await sharp(buffer).metadata()
             width = metadata.width || 1024
             height = metadata.height || 1024
-          } catch (e) {
+          } catch {
             // Use defaults
           }
           
@@ -1489,7 +1491,7 @@ export class DiscordConnector {
         const metadata = await sharp(buffer).metadata()
         width = metadata.width || 1024
         height = metadata.height || 1024
-      } catch (e) {
+      } catch {
         logger.debug({ url }, 'Could not get image dimensions, using defaults')
       }
       
