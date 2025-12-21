@@ -435,4 +435,3 @@ export class ToolError extends Chapter3Error {
     this.name = 'ToolError'
   }
 }
-

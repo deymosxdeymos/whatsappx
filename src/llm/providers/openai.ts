@@ -120,9 +120,12 @@ export class OpenAIProvider implements LLMProvider {
       // Parse response content
       const content: ContentBlock[] = []
 
-      // Add text content
-      if (message?.content) {
-        content.push({ type: 'text', text: message.content })
+      // Add text content (check reasoning_content as fallback for models like GLM-4/DeepSeek)
+      const textContent = message?.content?.trim()
+        ? message.content
+        : (message?.reasoning_content || message?.reasoning || '')
+      if (textContent) {
+        content.push({ type: 'text', text: textContent })
       }
 
       // Add tool calls if present

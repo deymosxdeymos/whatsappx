@@ -15,9 +15,14 @@ export class AnthropicProvider implements LLMProvider {
   readonly supportedModes: ('prefill' | 'chat')[] = ['prefill', 'chat']
 
   private client: Anthropic
+  private baseURL: string | undefined
 
-  constructor(apiKey: string) {
-    this.client = new Anthropic({ apiKey })
+  constructor(apiKey: string, baseURL?: string) {
+    this.baseURL = baseURL
+    this.client = new Anthropic({ 
+      apiKey,
+      ...(baseURL && { baseURL })
+    })
   }
 
   async complete(request: ProviderRequest): Promise<LLMCompletion> {
@@ -49,12 +54,23 @@ export class AnthropicProvider implements LLMProvider {
 
       const nonSystemMessages = request.messages.filter((m) => m.role !== 'system')
 
+      // For OpenAI-compatible proxies (like copilot-api), ensure there's at least one user message
+      // In pure prefill mode, all messages might be assistant messages
+      let finalMessages = nonSystemMessages
+      if (this.baseURL && !nonSystemMessages.some(m => m.role === 'user')) {
+        // Add a minimal user message at the start for compatibility
+        finalMessages = [
+          { role: 'user' as const, content: 'Continue.' },
+          ...nonSystemMessages
+        ]
+      }
+
       // Build request params (some models don't support both temperature and top_p)
       const params: any = {
         model: request.model,
         max_tokens: request.max_tokens,
         system: systemParam,
-        messages: nonSystemMessages,
+        messages: finalMessages,
         stop_sequences: request.stop_sequences,
       }
 

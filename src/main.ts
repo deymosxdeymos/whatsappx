@@ -95,10 +95,11 @@ async function main() {
       
       // Anthropic provider
       if (config?.anthropic_api_key) {
-        const provider = new AnthropicProvider(config.anthropic_api_key)
+        const baseUrl = config.anthropic_base_url
+        const provider = new AnthropicProvider(config.anthropic_api_key, baseUrl)
         // Register with vendor name so middleware can route correctly
         llmMiddleware.registerProvider(provider, vendorName)
-        logger.info({ vendorName }, 'Registered Anthropic provider')
+        logger.info({ vendorName, baseUrl: baseUrl || 'api.anthropic.com' }, 'Registered Anthropic provider')
       }
       
       // OpenAI-compatible provider (chat completions)

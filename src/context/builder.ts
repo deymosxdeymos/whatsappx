@@ -794,7 +794,7 @@ export class ContextBuilder {
       }
 
       participantMessages.push({
-        participant: msg.author.displayName,
+        participant: msg.author.bot ? config.innerName : msg.author.displayName,
         content,
         timestamp: msg.timestamp,
         messageId: msg.id,

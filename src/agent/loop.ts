@@ -25,12 +25,20 @@ import {
 import { ActivationStore, Activation, TriggerType } from '../activation/index.js'
 import { PluginContextFactory, ContextInjection } from '../tools/plugins/index.js'
 
+interface PendingActivation {
+  events: Event[]
+  channelId: string
+  guildId: string
+  triggeringMessageId?: string
+}
+
 export class AgentLoop {
   private running = false
   private botUserId?: string
   private botMessageIds = new Set<string>()  // Track bot's own message IDs
   private mcpInitialized = false
   private activeChannels = new Set<string>()  // Track channels currently being processed
+  private pendingActivations = new Map<string, PendingActivation[]>()  // Queue activations per channel
   private activationStore: ActivationStore
   private cacheDir: string
 
@@ -151,7 +159,12 @@ export class AgentLoop {
 
     // Check if this channel is already being processed
     if (this.activeChannels.has(channelId)) {
-      logger.debug({ channelId }, 'Channel already being processed, skipping')
+      // Queue this activation for later instead of dropping it
+      const pending: PendingActivation = { events, channelId, guildId, triggeringMessageId }
+      const queue = this.pendingActivations.get(channelId) || []
+      queue.push(pending)
+      this.pendingActivations.set(channelId, queue)
+      logger.debug({ channelId, queueLength: queue.length, triggeringMessageId }, 'Channel busy, queued activation for later')
       return
     }
 
@@ -215,7 +228,31 @@ export class AgentLoop {
       })
       .finally(() => {
         this.activeChannels.delete(channelId)
+        // Process any pending activations for this channel
+        this.processNextPendingActivation(channelId)
       })
+  }
+
+  /**
+   * Process the next pending activation for a channel, if any
+   */
+  private processNextPendingActivation(channelId: string): void {
+    const queue = this.pendingActivations.get(channelId)
+    if (!queue || queue.length === 0) {
+      this.pendingActivations.delete(channelId)
+      return
+    }
+
+    const pending = queue.shift()!
+    if (queue.length === 0) {
+      this.pendingActivations.delete(channelId)
+    }
+
+    logger.debug({ channelId, triggeringMessageId: pending.triggeringMessageId, remainingQueued: queue.length }, 'Processing queued activation')
+
+    // Re-run processBatch for this pending activation
+    // This will properly handle all the activation logic including tracing
+    this.processBatch(pending.events)
   }
   
   private determineActivationReason(events: Event[]): { 
@@ -405,6 +442,7 @@ export class AgentLoop {
   }
 
   private async shouldActivate(events: Event[], channelId: string, guildId: string): Promise<boolean> {
+    logger.debug({ eventCount: events.length, channelId, guildId }, 'shouldActivate called')
     // Load config early for API-only mode check
     let config: any = null
     try {
@@ -425,11 +463,13 @@ export class AgentLoop {
     
     // Check each message event for activation triggers
     for (const event of events) {
+      logger.debug({ eventType: event.type, eventData: event.data }, 'Checking event')
       if (event.type !== 'message') {
         continue
       }
 
       const message = event.data as any
+      logger.debug({ messageContent: message.content, authorId: message.author?.id, botUserId: this.botUserId }, 'Checking message for activation')
 
       // Skip Discord system messages (e.g., thread starter notifications)
       if (this.isSystemDiscordMessage(message)) {
@@ -438,6 +478,7 @@ export class AgentLoop {
 
       // Skip bot's own messages
       if (message.author?.id === this.botUserId) {
+        logger.debug('Skipping own message')
         continue
       }
 
@@ -479,7 +520,9 @@ export class AgentLoop {
               channelConfigs: inheritedPinnedConfigs,
             })
           } catch (error) {
-            logger.warn({ error }, 'Failed to load config for chain depth check')
+            const errorMessage = error instanceof Error ? error.message : String(error)
+            const stack = error instanceof Error ? error.stack : undefined
+            logger.warn({ error: errorMessage, stack }, 'Failed to load config for chain depth check')
             return false
           }
         }
@@ -535,6 +578,21 @@ export class AgentLoop {
         const chance = Math.random()
         if (chance < 1 / config.reply_on_random) {
           logger.debug({ messageId: message.id, chance, threshold: 1 / config.reply_on_random }, 'Activated by random chance')
+          return true
+        }
+      }
+
+      // 5. Check for bot name in message content
+      if (config.reply_on_name && config.name) {
+        const content = message.content?.toLowerCase() || ''
+        const botName = config.name.toLowerCase()
+        const firstName = botName.split(/\s+/)[0] // Match first name only
+        // Also check for common shortenings (e.g., "jang" from "ujang")
+        const shortName = firstName.length > 3 ? firstName.slice(-4) : firstName
+        const matches = content.includes(firstName) || content.includes(shortName)
+        logger.debug({ content, firstName, shortName, matches }, 'Name check')
+        if (matches) {
+          logger.debug({ messageId: message.id, botName: config.name, matchedName: firstName }, 'Activated by name mention')
           return true
         }
       }
@@ -2035,6 +2093,10 @@ export class AgentLoop {
     botName: string,
     additionalStopSequences?: string[]
   ): { text: string; truncatedAt: string | null } {
+    // Trim leading whitespace - models often start with \n\n
+    const trimmedStart = text.replace(/^\s+/, '')
+    const trimOffset = text.length - trimmedStart.length
+    
     // Collect ALL unique participant names from the conversation
     const participants = new Set<string>()
     for (const msg of messages) {
@@ -2045,33 +2107,64 @@ export class AgentLoop {
 
     // Check if response STARTS with another participant's name (complete hallucination)
     // This catches cases where the model role-plays as another user from the beginning
+    // Use trimmed text to ignore leading whitespace
     for (const participant of participants) {
       const startPattern = `${participant}:`
-      if (text.startsWith(startPattern)) {
+      if (trimmedStart.startsWith(startPattern)) {
         logger.warn({ participant, responseStart: text.substring(0, 100) }, 
           'Response starts with another participant - complete hallucination, discarding')
         return { text: '', truncatedAt: `start_hallucination:${participant}` }
       }
     }
 
-    // Find the earliest occurrence of any stop sequence
+    // Check if response starts with ANY "word:" pattern that isn't the bot's name
+    // This catches hallucinated participants that don't exist in the conversation
+    const startPatternMatch = trimmedStart.match(/^([^\s:]{1,50}):\s/)
+    if (startPatternMatch) {
+      const potentialParticipant = startPatternMatch[1]
+      // If it's not the bot's name, it's a hallucinated participant
+      if (potentialParticipant !== botName && potentialParticipant.toLowerCase() !== botName.toLowerCase()) {
+        logger.warn({ potentialParticipant, responseStart: text.substring(0, 100) }, 
+          'Response starts with unknown participant pattern - hallucinated participant, discarding')
+        return { text: '', truncatedAt: `start_hallucination:${potentialParticipant}` }
+      }
+    }
+
+    // Find the earliest occurrence of any stop sequence (in trimmed text)
     let earliestIndex = -1
     let truncatedAt: string | null = null
 
     // Check participant patterns (with newline prefix - mid-response hallucination)
     for (const participant of participants) {
       const pattern = `\n${participant}:`
-      const index = text.indexOf(pattern)
+      const index = trimmedStart.indexOf(pattern)
       if (index !== -1 && (earliestIndex === -1 || index < earliestIndex)) {
         earliestIndex = index
         truncatedAt = `participant:${participant}`
       }
     }
 
+    // Check for ANY "\nword:" pattern mid-response (catches hallucinated participants)
+    // This is more aggressive - any newline followed by word: that isn't the bot
+    const midPatternRegex = /\n([^\s:\n]{1,50}):\s/g
+    let match
+    while ((match = midPatternRegex.exec(trimmedStart)) !== null) {
+      const potentialParticipant = match[1]
+      // Skip if it's the bot's name (bot continuing is fine)
+      if (potentialParticipant === botName || potentialParticipant.toLowerCase() === botName.toLowerCase()) {
+        continue
+      }
+      const index = match.index
+      if (earliestIndex === -1 || index < earliestIndex) {
+        earliestIndex = index
+        truncatedAt = `hallucinated_participant:${potentialParticipant}`
+      }
+    }
+
     // Check additional stop sequences
     if (additionalStopSequences) {
       for (const stopSeq of additionalStopSequences) {
-        const index = text.indexOf(stopSeq)
+        const index = trimmedStart.indexOf(stopSeq)
         if (index !== -1 && (earliestIndex === -1 || index < earliestIndex)) {
           earliestIndex = index
           truncatedAt = `stop:${stopSeq.replace(/\n/g, '\\n')}`
@@ -2081,10 +2174,12 @@ export class AgentLoop {
 
     if (earliestIndex !== -1) {
       logger.info({ truncatedAt, position: earliestIndex, originalLength: text.length }, 'Truncated completion at stop sequence')
-      return { text: text.substring(0, earliestIndex), truncatedAt }
+      // Return trimmed text up to the stop point
+      return { text: trimmedStart.substring(0, earliestIndex), truncatedAt }
     }
 
-    return { text, truncatedAt: null }
+    // Return trimmed text if no truncation needed
+    return { text: trimmedStart, truncatedAt: null }
   }
 }
 

@@ -13,117 +13,143 @@ import {
   WAMessageContent,
   WAMessageKey,
   makeCacheableSignalKeyStore,
-} from '@whiskeysockets/baileys'
-import { Boom } from '@hapi/boom'
-import P from 'pino'
+} from "@whiskeysockets/baileys";
+import { Boom } from "@hapi/boom";
+import P from "pino";
 
 export interface AuthCallbacks {
-  onConnected: (botJid: string) => void  // Full JID like 12345@s.whatsapp.net
-  onDisconnected: (reason: string, shouldReconnect: boolean) => void
-  onQRCode: (qr: string) => void
+  onConnected: (botJid: string) => void;
+  onDisconnected: (reason: string, shouldReconnect: boolean) => void;
+  onQRCode: (qr: string) => void;
 }
 
 export interface AuthOptions {
-  /** Callback to retrieve stored messages for decryption */
-  getMessage?: (key: WAMessageKey) => Promise<WAMessageContent | undefined>
-  /** Enable full history sync (requires desktop browser emulation) */
-  syncFullHistory?: boolean
+  getMessage?: (key: WAMessageKey) => Promise<WAMessageContent | undefined>;
+  syncFullHistory?: boolean;
+  phoneNumber?: string;
 }
 
 export async function createAuthenticatedSocket(
   sessionPath: string,
   callbacks: AuthCallbacks,
-  options: AuthOptions = {}
+  options: AuthOptions = {},
 ): Promise<WASocket> {
-  let state, saveCreds
+  const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
+
+  let version: [number, number, number];
   try {
-    const authResult = await useMultiFileAuthState(sessionPath)
-    state = authResult.state
-    saveCreds = authResult.saveCreds
-  } catch (e) {
-    throw new Error(`Failed to load WhatsApp session from ${sessionPath}: ${e}`)
+    const { version: v } = await fetchLatestBaileysVersion();
+    version = v;
+  } catch {
+    version = [2, 3000, 1015901307];
   }
 
-  let version: [number, number, number]
-  try {
-    const versionResult = await fetchLatestBaileysVersion()
-    version = versionResult.version
-  } catch (e) {
-    console.warn('Failed to fetch latest Baileys version, using default:', e)
-    version = [2, 3000, 1015901307]  // Fallback version
-  }
-
-  // Create a silent logger for baileys internals
-  const logger = P({ level: 'silent' }) as unknown as Parameters<typeof makeWASocket>[0]['logger']
+  const logLevel = process.env.WHATSAPP_LOG_LEVEL ?? "silent";
+  const logger = P({ level: logLevel });
+  const normalizedPhoneNumber = options.phoneNumber?.replace(/\D/g, "");
+  const usePairingCode = !!normalizedPhoneNumber && !state.creds.registered;
+  let pairingCodeRequested = false;
 
   const socket = makeWASocket({
     version,
     auth: {
       creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, logger!),
+      keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
     logger,
-    printQRInTerminal: true,
-    // Desktop browser emulation for full history sync
-    browser: options.syncFullHistory ? Browsers.macOS('Desktop') : Browsers.ubuntu('Chrome'),
-    // Enable full history sync
+    browser: ["Windows", "Chrome", "Chrome 114.0.5735.198"],
     syncFullHistory: options.syncFullHistory ?? true,
-    // Required for message decryption and poll updates
     getMessage: options.getMessage,
-    // Connection stability
-    connectTimeoutMs: 60_000,
-    defaultQueryTimeoutMs: undefined,
+    connectTimeoutMs: 120_000,
     keepAliveIntervalMs: 30_000,
-    // Don't mark as online immediately (preserves phone notifications)
     markOnlineOnConnect: false,
-  })
+  });
 
-  // Handle connection updates
-  socket.ev.on('connection.update', (update: Partial<ConnectionState>) => {
-    const { connection, lastDisconnect, qr } = update
+  if (options.phoneNumber && !normalizedPhoneNumber) {
+    console.warn(
+      "WHATSAPP_PHONE_NUMBER has no digits; falling back to QR pairing.",
+    );
+  }
+
+  const requestPairingCode = async () => {
+    if (!normalizedPhoneNumber || pairingCodeRequested) return;
+    pairingCodeRequested = true;
+
+    try {
+      const code = await socket.requestPairingCode(normalizedPhoneNumber);
+      console.log("\n========================================");
+      console.log("PAIRING CODE:", code);
+      console.log("========================================");
+      console.log(
+        "Enter this code in WhatsApp > Linked Devices > Link with phone number",
+      );
+      console.log("");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error("Failed to get pairing code:", message);
+      pairingCodeRequested = false;
+    }
+  };
+
+  socket.ev.on("connection.update", (update: Partial<ConnectionState>) => {
+    const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      callbacks.onQRCode(qr)
+      if (usePairingCode) {
+        requestPairingCode();
+      } else {
+        callbacks.onQRCode(qr);
+      }
     }
 
-    if (connection === 'close') {
-      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut
+    if (connection === "close") {
+      if (logLevel !== "silent" && lastDisconnect?.error) {
+        console.error("Disconnect error details:", lastDisconnect.error);
+      }
+      const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+      const statusLabel =
+        statusCode !== undefined
+          ? DisconnectReason[statusCode] ?? String(statusCode)
+          : "unknown";
 
+      if (usePairingCode) {
+        pairingCodeRequested = false;
+      }
+
+      if (statusCode === DisconnectReason.badSession) {
+        callbacks.onDisconnected(
+          `Bad session (${statusLabel}). Delete session folder and restart.`,
+          false,
+        );
+        return;
+      }
+
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
       if (statusCode === DisconnectReason.loggedOut) {
-        callbacks.onDisconnected('Logged out. Delete session folder and restart to re-scan QR.', false)
+        callbacks.onDisconnected(
+          "Logged out. Delete session folder and restart.",
+          false,
+        );
       } else {
-        const reason = (lastDisconnect?.error as Error)?.message || 'Unknown error'
-        callbacks.onDisconnected(`Connection closed: ${reason}`, shouldReconnect)
+        const errorMessage = (lastDisconnect?.error as Error)?.message;
+        callbacks.onDisconnected(
+          `Connection closed (${statusLabel}): ${errorMessage ?? "Unknown error"}`,
+          shouldReconnect,
+        );
       }
     }
 
-    if (connection === 'open') {
-      // Extract proper JID - socket.user.id format varies:
-      // - "12345:67@s.whatsapp.net" (with device suffix)
-      // - "12345@s.whatsapp.net" (without device suffix)
-      const rawId = socket.user?.id || 'unknown@s.whatsapp.net'
-      
-      // Normalize to phone@s.whatsapp.net format
-      let botJid: string
-      if (rawId.includes(':')) {
-        // Has device suffix like "12345:67@s.whatsapp.net" -> "12345@s.whatsapp.net"
-        const phone = rawId.split(':')[0]
-        botJid = `${phone}@s.whatsapp.net`
-      } else if (rawId.includes('@')) {
-        // Already proper format
-        botJid = rawId
-      } else {
-        // Just phone number
-        botJid = `${rawId}@s.whatsapp.net`
+    if (connection === "open") {
+      const rawId = socket.user?.id || "unknown@s.whatsapp.net";
+      let botJid = rawId;
+      if (rawId.includes(":")) {
+        botJid = `${rawId.split(":")[0]}@s.whatsapp.net`;
       }
-      
-      callbacks.onConnected(botJid)
+      callbacks.onConnected(botJid);
     }
-  })
+  });
 
-  // Save credentials on update
-  socket.ev.on('creds.update', saveCreds)
+  socket.ev.on("creds.update", saveCreds);
 
-  return socket
+  return socket;
 }

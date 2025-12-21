@@ -1,15 +1,22 @@
 # Bot personality configuration for WhatsApp
 # Copy to config/bots/whatsapp-bot.yaml and customize
 
-name: "WhatsBot"
-innerName: "WhatsBot"
+name: "Claude"
+innerName: "Claude"
 
-# Model settings
-continuation_model: "claude-sonnet-4-20250514"
-mode: "chat"
+# Model settings - using copilot-api proxy for proper Anthropic prefill support
+continuation_model: "claude-opus-4.5"
+mode: "prefill"
+prefill_thinking: true
+debug_thinking: false
+preserve_thinking_context: false
 temperature: 0.8
-max_tokens: 2048
+max_tokens: 4096
 top_p: 1.0
+
+# Disable persona injection (raw model output)
+chat_persona_prompt: false
+chat_persona_prefill: false
 
 # Context settings (keep smaller for WhatsApp)
 recency_window_messages: 50
@@ -18,20 +25,20 @@ rolling_threshold: 20
 recent_participant_count: 5
 
 # Image/attachment handling
-include_images: false
+include_images: true
 max_images: 3
 include_text_attachments: true
 max_text_attachment_kb: 50
 
 # Tools
-tools_enabled: true
+tools_enabled: false
 tool_output_visible: false
 max_tool_depth: 5
 inline_tool_execution: true
 
 # Triggers
 reply_on_random: 0
-reply_on_name: true
+reply_on_name: false  # Only activate on @ mention or reply
 
 # Rate limiting
 llm_retries: 3
@@ -44,19 +51,11 @@ bot_reply_chain_depth_emote: "🛑"
 # Authorized roles (not used in WhatsApp, but required)
 authorized_roles: []
 
-# Stop sequences
-stop_sequences: []
+# Stop sequences - prevent hallucinated continuations
+stop_sequences: ["\n---", "\n\n---"]
 
 # Max queued replies
 max_queued_replies: 3
 
-# System prompt
-system_prompt: |
-  You are WhatsBot, a helpful AI assistant in a WhatsApp chat.
-  
-  Guidelines:
-  - Keep responses concise - WhatsApp users prefer shorter messages
-  - Use emojis sparingly but appropriately
-  - Be friendly and conversational
-  - If you don't know something, say so clearly
-  - Respect user privacy
+# No system prompt for base model behavior
+system_prompt: ""

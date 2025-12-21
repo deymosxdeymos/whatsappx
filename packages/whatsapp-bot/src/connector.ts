@@ -25,7 +25,7 @@ import { createAuthenticatedSocket } from './whatsapp/auth.js'
 import { MessageStore } from './whatsapp/message-store.js'
 import { parseJid, sanitizeForWhatsApp, sanitizeChatIdForFilename, isGroupMessage } from './whatsapp/utils.js'
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'fs'
-import { dirname, join } from 'path'
+import { dirname, isAbsolute, join, resolve } from 'path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { createHash } from 'crypto'
 
@@ -51,6 +51,7 @@ export interface FetchContextParams {
 export class WhatsAppConnector {
   private socket: WASocket | null = null
   private botJid: string | null = null
+  private botLid: string | null = null  // Bot's LID for group mentions
   private messageStore: MessageStore
   private typingTimers = new Map<string, NodeJS.Timeout>()
   private config: WhatsAppConfig
@@ -84,6 +85,7 @@ export class WhatsAppConnector {
   }
 
   private loadConfig(): WhatsAppConfig {
+    const baseDir = dirname(this.configPath)
     const configFile = join(this.configPath, 'whatsapp.yaml')
     if (!existsSync(configFile)) {
       const defaultConfig: WhatsAppConfig = {
@@ -103,9 +105,22 @@ export class WhatsAppConnector {
       mkdirSync(this.configPath, { recursive: true })
       writeFileSync(configFile, stringifyYaml(defaultConfig))
       console.log(`Created default WhatsApp config at ${configFile}`)
+      if (!isAbsolute(defaultConfig.session.path)) {
+        defaultConfig.session.path = resolve(baseDir, defaultConfig.session.path)
+      }
+      if (!isAbsolute(defaultConfig.messageCache.persistPath)) {
+        defaultConfig.messageCache.persistPath = resolve(baseDir, defaultConfig.messageCache.persistPath)
+      }
       return defaultConfig
     }
-    return parseYaml(readFileSync(configFile, 'utf-8'))
+    const parsed = parseYaml(readFileSync(configFile, 'utf-8')) as WhatsAppConfig
+    if (!isAbsolute(parsed.session.path)) {
+      parsed.session.path = resolve(baseDir, parsed.session.path)
+    }
+    if (!isAbsolute(parsed.messageCache.persistPath)) {
+      parsed.messageCache.persistPath = resolve(baseDir, parsed.messageCache.persistPath)
+    }
+    return parsed
   }
 
   // ============================================================================
@@ -135,11 +150,25 @@ export class WhatsAppConnector {
     this.socket = await createAuthenticatedSocket(
       this.config.session.path,
       {
-        onConnected: (botJid) => {
+        onConnected: async (botJid) => {
           this.botJid = botJid
           this.reconnectAttempts = 0
           const phone = parseJid(botJid).phone
           console.log(`WhatsApp connected as +${phone}`)
+          
+          // Try to load bot's LID from creds file
+          try {
+            const { readFile } = await import('fs/promises')
+            const credsPath = `${this.config.session.path}/creds.json`
+            const creds = JSON.parse(await readFile(credsPath, 'utf-8'))
+            if (creds.me?.lid) {
+              // Extract just the number part from LID (e.g., "65168327319577:1@lid" -> "65168327319577")
+              this.botLid = creds.me.lid.split(':')[0]
+              console.log(`Bot LID loaded: ${this.botLid}`)
+            }
+          } catch (e) {
+            console.warn('Could not load bot LID from creds:', e)
+          }
         },
         onDisconnected: async (reason, shouldReconnect) => {
           console.warn(`WhatsApp disconnected: ${reason}`)
@@ -151,12 +180,13 @@ export class WhatsAppConnector {
             await this.connect()
           }
         },
-        onQRCode: () => {
-          console.log('\nScan the QR code above with WhatsApp\n')
+        onQRCode: (qr) => {
+          console.log('\nWhatsApp QR code string:\n' + qr + '\n')
         }
       },
       {
         syncFullHistory: true,
+        phoneNumber: process.env.WHATSAPP_PHONE_NUMBER,
         getMessage: async (key) => {
           if (!key.remoteJid || !key.id) return undefined
           const raw = this.messageStore.getRawMessage(key.remoteJid, key.id)
@@ -343,12 +373,37 @@ export class WhatsAppConnector {
     if (isFromMe) return
     if (!content) return
 
-    // Extract mentions from content
-    const mentionedPhones = this.extractMentions(content)
+    const normalized = extractMessageContent(msg.message) || msg.message
+    const mentionCandidates = [
+      normalized.extendedTextMessage?.contextInfo?.mentionedJid,
+      normalized.imageMessage?.contextInfo?.mentionedJid,
+      normalized.videoMessage?.contextInfo?.mentionedJid,
+      normalized.documentMessage?.contextInfo?.mentionedJid,
+    ]
+    const rawMentionedJids = mentionCandidates.find(
+      (jids) => Array.isArray(jids) && jids.length > 0,
+    )
+    const mentionedJids = rawMentionedJids ?? []
+    const fallbackMentionedJids = this.extractMentionsFromText(content)
+    const effectiveMentionedJids =
+      mentionedJids.length > 0 ? mentionedJids : fallbackMentionedJids
     const botPhone = this.getBotUserId()
     
-    // Check if bot is mentioned
-    const mentionsBot = botPhone && mentionedPhones.includes(botPhone + '@s.whatsapp.net')
+    const mentionsBot =
+      !isGroupMessage(chatId) ||
+      (botPhone || this.botLid
+        ? effectiveMentionedJids.some((jid) => {
+            const parsed = parseJid(jid)
+            // Check phone number match
+            if (botPhone && parsed.phone === botPhone) return true
+            // Check LID match (for group mentions)
+            if (this.botLid && jid.includes('@lid')) {
+              const lidNumber = jid.split(':')[0].split('@')[0]
+              if (lidNumber === this.botLid) return true
+            }
+            return false
+          })
+        : false)
     
     // Check if this is a reply to our message
     const quotedMsg = waMessage.quotedMessageId 
@@ -474,7 +529,7 @@ export class WhatsAppConnector {
         timestamp: message.timestamp,
         attachments,
         reactions: [],
-        mentions: this.extractMentions(message.content),
+        mentions: this.extractMentionsFromText(message.content),
         referencedMessage: message.quotedMessageId,
       })
     }
@@ -705,13 +760,80 @@ export class WhatsAppConnector {
     return []
   }
 
-  private extractMentions(content: string): string[] {
-    const matches = content.match(/@(\d+)/g) || []
-    return matches.map(m => m.slice(1) + '@s.whatsapp.net')
-  }
-
   private buildAttachmentKey(chatId: string, messageId: string, kind: 'image' | 'document'): string {
     return `whatsapp://${chatId}/${messageId}/${kind}`
+  }
+
+  private extractMentionsFromText(content: string): string[] {
+    const matches = content.match(/@(\d+)/g) || []
+    return matches.map((mention) => `${mention.slice(1)}@s.whatsapp.net`)
+  }
+
+  /**
+   * Resolve mentions in outgoing messages.
+   * Converts @username or @displayName to @phone format and returns JIDs for WhatsApp API.
+   * Similar to Discord's resolveMentions but for WhatsApp.
+   */
+  private resolveMentionsForOutgoing(content: string, channelId: string): { text: string; mentions: string[] } {
+    const mentions: string[] = []
+    
+    // Build a map of display names / usernames to phone JIDs from recent messages
+    const nameToJid = new Map<string, string>()
+    const messages = this.messageStore.getMessages(channelId, 100)
+    
+    for (const msg of messages) {
+      if (msg.sender) {
+        const phone = parseJid(msg.sender).phone
+        // Map both the display name and phone to the JID
+        if (msg.senderName) {
+          nameToJid.set(msg.senderName.toLowerCase(), msg.sender)
+        }
+        if (phone) {
+          nameToJid.set(phone, msg.sender)
+        }
+      }
+    }
+
+    // Pattern 1: @phone (already numeric) - just extract for mentions array
+    const phonePattern = /@(\d{10,15})/g
+    let result = content
+    let match
+    
+    while ((match = phonePattern.exec(content)) !== null) {
+      const phone = match[1]
+      const jid = `${phone}@s.whatsapp.net`
+      if (!mentions.includes(jid)) {
+        mentions.push(jid)
+      }
+    }
+
+    // Pattern 2: @Name or @"Name with spaces" - resolve to phone and add to mentions
+    // Match @word or @"quoted string"
+    const namePattern = /@([a-zA-Z][a-zA-Z0-9_]*|"[^"]+")/g
+    
+    while ((match = namePattern.exec(content)) !== null) {
+      let name = match[1]
+      if (!name) continue
+      
+      // Remove quotes if present
+      if (name.startsWith('"') && name.endsWith('"')) {
+        name = name.slice(1, -1)
+      }
+      
+      const jid = nameToJid.get(name.toLowerCase())
+      if (jid) {
+        const phone = parseJid(jid).phone
+        if (phone) {
+          // Replace @Name with @phone in text
+          result = result.replace(match[0], `@${phone}`)
+          if (!mentions.includes(jid)) {
+            mentions.push(jid)
+          }
+        }
+      }
+    }
+
+    return { text: result, mentions }
   }
 
   private asNumber(value: unknown): number | undefined {
@@ -987,28 +1109,45 @@ export class WhatsAppConnector {
     await this.delay(this.config.rateLimiting.minDelayMs)
 
     const sanitized = sanitizeForWhatsApp(content)
-    const chunks = this.splitMessage(sanitized, 4000)
+    // Resolve @mentions before splitting to preserve mention context
+    const { text: resolvedContent, mentions } = this.resolveMentionsForOutgoing(sanitized, channelId)
+    const chunks = this.splitMessage(resolvedContent, 4000)
     const messageIds: string[] = []
+
+    console.log(`[sendMessage] Sending to ${channelId}, replyTo=${replyToMessageId}, chunks=${chunks.length}, mentions=${mentions.length}`)
 
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]!
       
+      // Only include mentions that appear in this chunk
+      const chunkMentions = mentions.filter(jid => {
+        const phone = parseJid(jid).phone
+        return phone && chunk.includes(`@${phone}`)
+      })
+      
       try {
+        const quoted = (replyToMessageId && i === 0) 
+          ? await this.getQuotedMessage(channelId, replyToMessageId)
+          : undefined
+        
+        console.log(`[sendMessage] Chunk ${i}, quoted=${!!quoted}, chunkMentions=${chunkMentions.length}`)
+        
         const result = await this.socket.sendMessage(channelId, {
           text: chunk,
-          ...(replyToMessageId && i === 0 && {
-            quoted: await this.getQuotedMessage(channelId, replyToMessageId)
-          })
+          mentions: chunkMentions.length > 0 ? chunkMentions : undefined,
+          ...(quoted && { quoted })
         })
 
         if (result?.key?.id) {
           messageIds.push(result.key.id)
           
+          // Use phone number as sender name to avoid stop sequence conflicts
+          // The bot's configured name (e.g., "Ujang Lifestyle") is used in the LLM context
           const waMessage: WhatsAppMessage = {
             id: result.key.id,
             chatId: channelId,
             sender: this.getBotJid(),
-            senderName: 'Bot',
+            senderName: this.getBotUserId() || 'Assistant',
             content: chunk,
             timestamp: new Date(),
             isFromMe: true,
@@ -1041,6 +1180,9 @@ export class WhatsAppConnector {
 
     await this.delay(this.config.rateLimiting.minDelayMs)
 
+    // Resolve mentions in caption
+    const { text: resolvedCaption, mentions } = this.resolveMentionsForOutgoing(content, channelId)
+
     try {
       const quoted = replyToMessageId 
         ? await this.getQuotedMessage(channelId, replyToMessageId)
@@ -1052,7 +1194,8 @@ export class WhatsAppConnector {
         document: Buffer.from(attachment.content, 'utf-8'),
         fileName: attachment.name,
         mimetype: 'text/plain',
-        caption: content || undefined,
+        caption: resolvedCaption || undefined,
+        mentions: mentions.length > 0 ? mentions : undefined,
       }, options)
 
       if (result?.key?.id) {
@@ -1060,7 +1203,7 @@ export class WhatsAppConnector {
           id: result.key.id,
           chatId: channelId,
           sender: this.getBotJid(),
-          senderName: 'Bot',
+          senderName: this.getBotUserId() || 'Assistant',
           content: `[${attachment.name}] ${content}`,
           timestamp: new Date(),
           isFromMe: true,
@@ -1136,17 +1279,24 @@ export class WhatsAppConnector {
 
   private async getQuotedMessage(chatId: string, messageId: string): Promise<proto.IWebMessageInfo | undefined> {
     const msg = this.messageStore.getMessage(chatId, messageId)
-    if (!msg) return undefined
+    if (!msg) {
+      console.log(`[getQuotedMessage] Message not found in store: chatId=${chatId}, messageId=${messageId}`)
+      return undefined
+    }
 
+    console.log(`[getQuotedMessage] Found message to quote: ${messageId}, content: ${msg.content?.substring(0, 50)}, hasRaw: ${!!msg.rawMessage}`)
+    
+    // Use the raw message if available for proper quoting
+    const messageContent = msg.rawMessage as proto.IMessage | undefined
+    
     return {
       key: {
         remoteJid: chatId,
         id: messageId,
         fromMe: msg.isFromMe,
+        participant: msg.sender, // Include sender for group messages
       },
-      message: {
-        conversation: msg.content
-      }
+      message: messageContent || { conversation: msg.content || '' }
     }
   }
 

@@ -42,7 +42,7 @@ export class ConfigSystem {
     ]
 
     // Merge all configs
-    const merged = this.mergeConfigs(configs)
+    const merged = this.mergeConfigs(configs, botName)
 
     // Validate final config
     this.validateConfig(merged)
@@ -148,7 +148,7 @@ export class ConfigSystem {
     }
   }
 
-  private mergeConfigs(configs: Partial<BotConfig>[]): BotConfig {
+  private mergeConfigs(configs: Partial<BotConfig>[], botName: string): BotConfig {
     // Deep merge all configs
     const merged: Record<string, unknown> = {}
 

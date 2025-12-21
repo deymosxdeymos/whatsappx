@@ -1,0 +1,9 @@
+session:
+  path: ./cache/whatsapp-session
+messageCache:
+  maxMessagesPerChat: 500
+  persistPath: ./cache/whatsapp-messages
+chatWhitelist: []
+rateLimiting:
+  minDelayMs: 500
+  typingDurationMs: 5000

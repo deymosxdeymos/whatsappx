@@ -39,6 +39,7 @@ type LoggerLike = {
   warn: (data: unknown, msg?: string) => void
   error: (data: unknown, msg?: string) => void
   fatal: (data: unknown, msg?: string) => void
+  debug: (data: unknown, msg?: string) => void
 }
 
 type AgentLoopModule = { AgentLoop: Constructor<AgentLoopLike> }
@@ -97,13 +98,13 @@ async function main() {
     const emsPath = process.env.EMS_PATH
     const botNameOverride = process.env.BOT_NAME
 
-    let configPath = process.env.CONFIG_PATH || './config'
+    let configPath = process.env.CONFIG_PATH || join(rootDir, 'config')
     if (emsPath && botNameOverride) {
       configPath = emsPath
     }
 
-    const toolsPath = process.env.TOOLS_PATH || './tools'
-    const cachePath = process.env.CACHE_PATH || './cache'
+    const toolsPath = process.env.TOOLS_PATH || join(rootDir, 'tools')
+    const cachePath = process.env.CACHE_PATH || join(rootDir, 'cache')
 
     const { AgentLoop } = await importCore<AgentLoopModule>('agent/loop.js')
     const { ChannelStateManager } = await importCore<ChannelStateManagerModule>('agent/state-manager.js')
@@ -131,9 +132,10 @@ async function main() {
       const config = vendorConfig.config
 
       if (config?.anthropic_api_key) {
-        const provider = new AnthropicProvider(config.anthropic_api_key)
+        const baseUrl = config.anthropic_base_url
+        const provider = new AnthropicProvider(config.anthropic_api_key, baseUrl)
         llmMiddleware.registerProvider(provider, vendorName)
-        logger.info({ vendorName }, 'Registered Anthropic provider')
+        logger.info({ vendorName, baseUrl: baseUrl || 'api.anthropic.com' }, 'Registered Anthropic provider')
       }
 
       if (config?.openai_api_key) {
@@ -175,6 +177,16 @@ async function main() {
       }
     }
 
+    // Register GitHub Copilot provider (auto-refreshes tokens from ~/.pi/agent/oauth.json)
+    try {
+      const { GitHubCopilotProvider } = await importCore<{ GitHubCopilotProvider: Constructor<unknown> }>('llm/providers/github-copilot.js')
+      const copilotProvider = new GitHubCopilotProvider()
+      llmMiddleware.registerProvider(copilotProvider, 'github-copilot')
+      logger.info('Registered GitHub Copilot provider')
+    } catch (e) {
+      logger.debug('GitHub Copilot provider not available (no credentials)')
+    }
+
     const connector = new WhatsAppConnector(queue, configPath)
     await connector.start()
 
@@ -190,7 +202,15 @@ async function main() {
       throw new Error('Failed to connect to WhatsApp - QR code not scanned in time')
     }
 
-    const botName = botNameOverride || botUserId
+    const defaultBotName = 'whatsapp-bot'
+    let botName = botNameOverride || botUserId
+    if (!botNameOverride && !emsPath) {
+      const botConfigPath = join(configPath, 'bots', `${botUserId}.yaml`)
+      const defaultConfigPath = join(configPath, 'bots', `${defaultBotName}.yaml`)
+      if (!existsSync(botConfigPath) && existsSync(defaultConfigPath)) {
+        botName = defaultBotName
+      }
+    }
     logger.info({ botName, botUserId }, 'WhatsApp bot identity established')
 
     const agentLoop = new AgentLoop(
