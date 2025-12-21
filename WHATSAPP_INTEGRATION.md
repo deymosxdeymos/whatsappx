@@ -12,7 +12,7 @@ chapterx/
 │       ├── src/
 │       │   ├── connector.ts  # Main connector (Discord-compatible interface)
 │       │   ├── event-queue.ts
-│       │   ├── main.ts       # Standalone entry point
+│       │   ├── main.ts       # AgentLoop entry point
 │       │   └── whatsapp/     # WhatsApp-specific utilities
 │       ├── package.json
 │       └── README.md
@@ -46,32 +46,21 @@ npm run dev
 - **Before**: Counted from end of history, ignored the message parameter
 - **After**: Actually traces the reply chain from the given message
 
+### 4. AgentLoop entry point
+- **Before**: `main.ts` ran a standalone echo loop
+- **After**: `main.ts` initializes AgentLoop and uses the shared framework pipeline
+
+### 5. Media context caching
+- **Before**: `fetchContext()` returned empty images/documents
+- **After**: `fetchContext()` downloads images and text documents with caching
+
 ## Known Limitations
 
 - Delete message only works for bot's own messages (WhatsApp limitation)
-- No image/media processing yet (returns empty arrays)
-- No `.history` command support
-- No webhooks (simulated with prefixed messages)
+- `.history` is limited to the current chat (no cross-chat jumps)
+- Pins and threads are not supported
+- Webhooks are simulated with prefixed messages
 
 ## Integration with Chapter3 Framework
 
-The connector implements the same interface as DiscordConnector:
-
-```typescript
-import { WhatsAppConnector, EventQueue } from '@chapterx/whatsapp-bot'
-
-const queue = new EventQueue()
-const connector = new WhatsAppConnector(queue, './config')
-
-// Use with AgentLoop (type assertion needed due to minor interface differences)
-const agentLoop = new AgentLoop(
-  'bot-name',
-  queue,
-  connector as any,
-  stateManager,
-  configSystem,
-  contextBuilder,
-  llmMiddleware,
-  toolSystem
-)
-```
+The connector follows the Discord connector interface; if you wire AgentLoop manually, mirror `src/main.ts` and treat the connector as compatible with the Discord connector types.

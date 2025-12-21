@@ -103,8 +103,10 @@ export class MessageStore {
           // Convert date strings back to Date objects
           const converted = (messages as unknown[]).map(m => {
             const msg = m as Record<string, unknown>
+            const rawMessage = msg.rawMessage ? this.restoreBuffers(msg.rawMessage) : undefined
             return {
               ...msg,
+              rawMessage,
               timestamp: new Date(msg.timestamp as string)
             } as WhatsAppMessage
           })
@@ -128,6 +130,31 @@ export class MessageStore {
       // Log but don't crash - cache loss is acceptable
       console.warn('Failed to persist message cache:', e)
     }
+  }
+
+  private restoreBuffers(value: unknown): unknown {
+    if (Buffer.isBuffer(value)) {
+      return value
+    }
+
+    if (Array.isArray(value)) {
+      return value.map(item => this.restoreBuffers(item))
+    }
+
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>
+      if (record.type === 'Buffer' && Array.isArray(record.data)) {
+        return Buffer.from(record.data as number[])
+      }
+
+      const restored: Record<string, unknown> = {}
+      for (const [key, child] of Object.entries(record)) {
+        restored[key] = this.restoreBuffers(child)
+      }
+      return restored
+    }
+
+    return value
   }
 
   flush(): void {

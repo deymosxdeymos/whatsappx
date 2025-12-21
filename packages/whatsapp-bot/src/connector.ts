@@ -9,7 +9,7 @@
  * - No webhooks
  */
 
-import { WASocket, proto, MiscMessageGenerationOptions } from '@whiskeysockets/baileys'
+import { WASocket, proto, MiscMessageGenerationOptions, downloadContentFromMessage, extractMessageContent, toBuffer } from '@whiskeysockets/baileys'
 import { EventQueue } from './event-queue.js'
 import { Event } from './types.js'
 import {
@@ -17,14 +17,27 @@ import {
   WhatsAppMessage,
   WhatsAppDiscordMessage,
   WhatsAppContext,
+  CachedImage,
+  CachedDocument,
+  WhatsAppAttachment,
 } from './whatsapp/types.js'
 import { createAuthenticatedSocket } from './whatsapp/auth.js'
 import { MessageStore } from './whatsapp/message-store.js'
 import { parseJid, sanitizeForWhatsApp, sanitizeChatIdForFilename, isGroupMessage } from './whatsapp/utils.js'
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'fs'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import { createHash } from 'crypto'
+
+const MAX_TEXT_ATTACHMENT_BYTES = 200_000
+
+interface MediaCacheEntry {
+  filename: string
+  mediaType: string
+  width?: number
+  height?: number
+  tokenEstimate?: number
+}
 
 export interface FetchContextParams {
   channelId: string
@@ -44,6 +57,14 @@ export class WhatsAppConnector {
   private configPath: string
   private reconnectAttempts = 0
   private maxReconnectAttempts = 5
+  private imageCache = new Map<string, CachedImage>()
+  private documentCache = new Map<string, CachedDocument>()
+  private mediaIndex = new Map<string, MediaCacheEntry>()
+  private mediaIndexDirty = false
+  private documentIndexDirty = false
+  private mediaCacheDir: string
+  private mediaIndexPath: string
+  private documentIndexPath: string
 
   constructor(
     private queue: EventQueue,
@@ -55,6 +76,11 @@ export class WhatsAppConnector {
       this.config.messageCache.maxMessagesPerChat,
       this.config.messageCache.persistPath
     )
+    this.mediaCacheDir = join(this.config.messageCache.persistPath, 'media')
+    this.mediaIndexPath = join(this.config.messageCache.persistPath, 'media-index.json')
+    this.documentIndexPath = join(this.config.messageCache.persistPath, 'document-index.json')
+    this.loadMediaIndex()
+    this.loadDocumentIndex()
   }
 
   private loadConfig(): WhatsAppConfig {
@@ -145,6 +171,14 @@ export class WhatsAppConnector {
   async close(): Promise<void> {
     console.log('Stopping WhatsApp connector...')
     this.messageStore.flush()
+    if (this.mediaIndexDirty) {
+      this.saveMediaIndex()
+      this.mediaIndexDirty = false
+    }
+    if (this.documentIndexDirty) {
+      this.saveDocumentIndex()
+      this.documentIndexDirty = false
+    }
     if (this.socket) {
       try {
         this.socket.ev.removeAllListeners('connection.update')
@@ -353,11 +387,13 @@ export class WhatsAppConnector {
   }
 
   private extractTextContent(message: proto.IMessage): string | null {
+    const normalized = extractMessageContent(message) || message
     return (
-      message.conversation ||
-      message.extendedTextMessage?.text ||
-      message.imageMessage?.caption ||
-      message.videoMessage?.caption ||
+      normalized.conversation ||
+      normalized.extendedTextMessage?.text ||
+      normalized.imageMessage?.caption ||
+      normalized.videoMessage?.caption ||
+      normalized.documentMessage?.caption ||
       null
     )
   }
@@ -367,35 +403,281 @@ export class WhatsAppConnector {
   // ============================================================================
 
   async fetchContext(params: FetchContextParams): Promise<WhatsAppContext> {
-    const messages = this.messageStore.getMessages(params.channelId, params.depth)
+    const allMessages = this.messageStore.getMessages(params.channelId)
+    let endIndex = allMessages.length - 1
 
-    const discordMessages: WhatsAppDiscordMessage[] = messages.map(m => ({
-      id: m.id,
-      channelId: m.chatId,
-      guildId: m.chatId,
-      author: {
-        id: m.sender,
-        username: parseJid(m.sender).phone,
-        displayName: m.senderName,
-        bot: m.isFromMe,
-      },
-      content: m.content,
-      timestamp: m.timestamp,
-      attachments: [],
-      reactions: [],
-      mentions: this.extractMentions(m.content),
-      referencedMessage: m.quotedMessageId,
-    }))
+    if (params.targetMessageId) {
+      const targetIndex = allMessages.findIndex(m => m.id === params.targetMessageId)
+      if (targetIndex >= 0) {
+        endIndex = targetIndex
+      }
+    }
 
-    const configs = await this.fetchPinnedConfigs(params.channelId)
+    if (endIndex < 0) {
+      const configs = params.pinnedConfigs || await this.fetchPinnedConfigs(params.channelId)
+      return {
+        messages: [],
+        pinnedConfigs: configs,
+        images: [],
+        documents: [],
+        guildId: params.channelId,
+      }
+    }
+
+    let startIndex = Math.max(0, endIndex - params.depth + 1)
+    if (params.firstMessageId) {
+      const firstIndex = allMessages.findIndex(m => m.id === params.firstMessageId)
+      if (firstIndex >= 0 && firstIndex < startIndex) {
+        startIndex = firstIndex
+      }
+    }
+
+    let window = allMessages.slice(startIndex, endIndex + 1)
+    const historyResult = this.applyHistoryCommand(window, allMessages, params.depth)
+    window = historyResult.messages
+
+    const discordMessages: WhatsAppDiscordMessage[] = []
+    const images: CachedImage[] = []
+    const documents: CachedDocument[] = []
+    const addedImages = new Set<string>()
+    const addedDocuments = new Set<string>()
+
+    for (const message of window) {
+      const { attachments, imageResults, documentResults } = await this.collectAttachments(message)
+
+      for (const image of imageResults) {
+        if (!addedImages.has(image.url)) {
+          images.push(image)
+          addedImages.add(image.url)
+        }
+      }
+
+      for (const document of documentResults) {
+        const documentKey = `${document.messageId}:${document.filename}`
+        if (!addedDocuments.has(documentKey)) {
+          documents.push(document)
+          addedDocuments.add(documentKey)
+        }
+      }
+
+      discordMessages.push({
+        id: message.id,
+        channelId: message.chatId,
+        guildId: message.chatId,
+        author: {
+          id: message.sender,
+          username: parseJid(message.sender).phone,
+          displayName: message.senderName,
+          bot: message.isFromMe,
+        },
+        content: message.content,
+        timestamp: message.timestamp,
+        attachments,
+        reactions: [],
+        mentions: this.extractMentions(message.content),
+        referencedMessage: message.quotedMessageId,
+      })
+    }
+
+    const configs = params.pinnedConfigs || await this.fetchPinnedConfigs(params.channelId)
+
+    if (this.mediaIndexDirty) {
+      this.saveMediaIndex()
+      this.mediaIndexDirty = false
+    }
+
+    if (this.documentIndexDirty) {
+      this.saveDocumentIndex()
+      this.documentIndexDirty = false
+    }
+
+    const inheritanceInfo = historyResult.used
+      ? { historyOriginChannelId: params.channelId }
+      : undefined
 
     return {
       messages: discordMessages,
-      pinnedConfigs: params.pinnedConfigs || configs,
-      images: [],
-      documents: [],
+      pinnedConfigs: configs,
+      images,
+      documents,
       guildId: params.channelId,
+      inheritanceInfo,
     }
+  }
+
+  private applyHistoryCommand(
+    window: WhatsAppMessage[],
+    allMessages: WhatsAppMessage[],
+    maxMessages: number
+  ): { messages: WhatsAppMessage[]; used: boolean } {
+    for (let i = window.length - 1; i >= 0; i--) {
+      const message = window[i]
+      if (!message) continue
+
+      const content = message.content.trim()
+      if (!content.startsWith('.history')) {
+        continue
+      }
+
+      const historyRange = this.parseHistoryCommand(content)
+      if (historyRange === false) {
+        continue
+      }
+
+      if (historyRange === null) {
+        return {
+          messages: window.slice(i + 1),
+          used: true,
+        }
+      }
+
+      const afterHistory = window.slice(i + 1)
+      if (afterHistory.length >= maxMessages) {
+        return {
+          messages: afterHistory.slice(-maxMessages),
+          used: true,
+        }
+      }
+
+      const resolvedLast = this.resolveHistoryMarker(historyRange.last, message)
+      if (!resolvedLast) {
+        return {
+          messages: afterHistory,
+          used: true,
+        }
+      }
+
+      const lastIndex = allMessages.findIndex(m => m.id === resolvedLast)
+      if (lastIndex < 0) {
+        return {
+          messages: afterHistory,
+          used: true,
+        }
+      }
+
+      const resolvedFirst = this.resolveHistoryMarker(historyRange.first, message)
+      const firstIndex = resolvedFirst
+        ? allMessages.findIndex(m => m.id === resolvedFirst)
+        : -1
+
+      const remaining = maxMessages - afterHistory.length
+      const startIndex = firstIndex >= 0 && firstIndex <= lastIndex
+        ? firstIndex
+        : Math.max(0, lastIndex - remaining + 1)
+      let historySlice = allMessages.slice(startIndex, lastIndex + 1)
+
+      if (historySlice.length > remaining) {
+        historySlice = historySlice.slice(-remaining)
+      }
+
+      return {
+        messages: [...historySlice, ...afterHistory],
+        used: true,
+      }
+    }
+
+    return { messages: window, used: false }
+  }
+
+  private parseHistoryCommand(content: string): { first?: string; last: string } | null | false {
+    const lines = content.split('\n')
+    if (lines.length < 2 || lines[1] !== '---') {
+      return false
+    }
+
+    let first: string | undefined
+    let last: string | undefined
+
+    for (let i = 2; i < lines.length; i++) {
+      const line = lines[i]?.trim()
+      if (!line) continue
+
+      if (line.startsWith('first:')) {
+        first = line.substring(6).trim()
+      } else if (line.startsWith('last:')) {
+        last = line.substring(5).trim()
+      }
+    }
+
+    if (!last) {
+      return null
+    }
+
+    return { first, last }
+  }
+
+  private resolveHistoryMarker(value: string | undefined, message: WhatsAppMessage): string | undefined {
+    if (!value) return undefined
+    const normalized = value.toLowerCase()
+
+    if (normalized === 'reply' || normalized === 'quoted' || normalized === 'quote') {
+      return message.quotedMessageId
+    }
+
+    if (normalized === 'this' || normalized === 'here') {
+      return message.id
+    }
+
+    return value
+  }
+
+  private async collectAttachments(
+    message: WhatsAppMessage
+  ): Promise<{ attachments: WhatsAppAttachment[]; imageResults: CachedImage[]; documentResults: CachedDocument[] }> {
+    const rawMessage = message.rawMessage as proto.IMessage | undefined
+    const normalized = rawMessage ? (extractMessageContent(rawMessage) || rawMessage) : undefined
+    const attachments: WhatsAppAttachment[] = []
+    const imageResults: CachedImage[] = []
+    const documentResults: CachedDocument[] = []
+
+    if (normalized?.imageMessage) {
+      const imageMessage = normalized.imageMessage
+      const attachmentKey = this.buildAttachmentKey(message.chatId, message.id, 'image')
+      const contentType = imageMessage.mimetype || 'image/jpeg'
+      const width = this.asNumber(imageMessage.width)
+      const height = this.asNumber(imageMessage.height)
+      const size = this.asNumber(imageMessage.fileLength) || 0
+
+      attachments.push({
+        id: message.id,
+        url: attachmentKey,
+        filename: `image-${message.id}.jpg`,
+        contentType,
+        size,
+        width,
+        height,
+      })
+
+      const cached = await this.cacheImage(attachmentKey, imageMessage, contentType, width, height)
+      if (cached) {
+        imageResults.push(cached)
+      }
+    }
+
+    if (normalized?.documentMessage) {
+      const documentMessage = normalized.documentMessage
+      const attachmentKey = this.buildAttachmentKey(message.chatId, message.id, 'document')
+      const contentType = documentMessage.mimetype || 'application/octet-stream'
+      const size = this.asNumber(documentMessage.fileLength) || 0
+      const filename = documentMessage.fileName || `document-${message.id}`
+
+      attachments.push({
+        id: message.id,
+        url: attachmentKey,
+        filename,
+        contentType,
+        size,
+      })
+
+      if (this.isTextDocument(contentType, filename)) {
+        const cached = await this.cacheDocument(attachmentKey, message.id, documentMessage, contentType, size, filename)
+        if (cached) {
+          documentResults.push(cached)
+        }
+      }
+    }
+
+    return { attachments, imageResults, documentResults }
   }
 
   private chatIdToFilename(chatId: string): string {
@@ -426,6 +708,269 @@ export class WhatsAppConnector {
   private extractMentions(content: string): string[] {
     const matches = content.match(/@(\d+)/g) || []
     return matches.map(m => m.slice(1) + '@s.whatsapp.net')
+  }
+
+  private buildAttachmentKey(chatId: string, messageId: string, kind: 'image' | 'document'): string {
+    return `whatsapp://${chatId}/${messageId}/${kind}`
+  }
+
+  private asNumber(value: unknown): number | undefined {
+    if (value === null || value === undefined) return undefined
+    if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
+    if (typeof value === 'string') {
+      const parsed = Number(value)
+      return Number.isFinite(parsed) ? parsed : undefined
+    }
+    if (typeof value === 'object' && value && 'toNumber' in value) {
+      const num = (value as { toNumber: () => number }).toNumber()
+      return Number.isFinite(num) ? num : undefined
+    }
+    return undefined
+  }
+
+  private detectImageType(buffer: Buffer): string | null {
+    if (buffer.length < 4) return null
+
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47) {
+      return 'image/png'
+    }
+
+    if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) {
+      return 'image/jpeg'
+    }
+
+    if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38) {
+      return 'image/gif'
+    }
+
+    if (buffer.length >= 12 &&
+        buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46 &&
+        buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50) {
+      return 'image/webp'
+    }
+
+    return null
+  }
+
+  private isTextDocument(contentType: string | undefined, filename: string | undefined): boolean {
+    const textMimeTypes = [
+      'text/',
+      'application/json',
+      'application/xml',
+      'application/javascript',
+      'application/typescript',
+      'application/x-yaml',
+      'application/yaml',
+      'application/x-sh',
+      'application/x-python',
+    ]
+
+    if (contentType) {
+      for (const mime of textMimeTypes) {
+        if (contentType.startsWith(mime)) {
+          return true
+        }
+      }
+    }
+
+    const textExtensions = [
+      '.txt', '.md', '.markdown', '.rst',
+      '.py', '.js', '.ts', '.jsx', '.tsx', '.mjs', '.cjs',
+      '.json', '.yaml', '.yml', '.toml', '.xml',
+      '.html', '.htm', '.css', '.scss', '.sass', '.less',
+      '.sh', '.bash', '.zsh', '.fish',
+      '.c', '.cpp', '.h', '.hpp', '.cc', '.cxx',
+      '.java', '.rs', '.go', '.rb', '.php',
+      '.sql', '.graphql', '.gql',
+      '.lua', '.perl', '.pl', '.r',
+      '.swift', '.kt', '.kts', '.scala',
+      '.vim', '.el', '.lisp', '.clj', '.cljs',
+      '.ini', '.cfg', '.conf', '.config',
+      '.log', '.csv', '.tsv',
+    ]
+
+    const name = filename?.toLowerCase() || ''
+    return textExtensions.some(ext => name.endsWith(ext))
+  }
+
+  private loadMediaIndex(): void {
+    if (!existsSync(this.mediaIndexPath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.mediaIndexPath, 'utf-8')) as Record<string, MediaCacheEntry>
+      for (const [key, value] of Object.entries(parsed)) {
+        if (value && typeof value.filename === 'string' && typeof value.mediaType === 'string') {
+          this.mediaIndex.set(key, value)
+        }
+      }
+    } catch (error) {
+      console.warn('Failed to load WhatsApp media cache index:', error)
+    }
+  }
+
+  private saveMediaIndex(): void {
+    try {
+      mkdirSync(dirname(this.mediaIndexPath), { recursive: true })
+      const data = Object.fromEntries(this.mediaIndex)
+      writeFileSync(this.mediaIndexPath, JSON.stringify(data, null, 2))
+    } catch (error) {
+      console.warn('Failed to save WhatsApp media cache index:', error)
+    }
+  }
+
+  private loadDocumentIndex(): void {
+    if (!existsSync(this.documentIndexPath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.documentIndexPath, 'utf-8')) as Record<string, CachedDocument>
+      for (const [key, value] of Object.entries(parsed)) {
+        if (value && typeof value.messageId === 'string') {
+          this.documentCache.set(key, value)
+        }
+      }
+    } catch (error) {
+      console.warn('Failed to load WhatsApp document cache:', error)
+    }
+  }
+
+  private saveDocumentIndex(): void {
+    try {
+      mkdirSync(dirname(this.documentIndexPath), { recursive: true })
+      const data = Object.fromEntries(this.documentCache)
+      writeFileSync(this.documentIndexPath, JSON.stringify(data, null, 2))
+    } catch (error) {
+      console.warn('Failed to save WhatsApp document cache:', error)
+    }
+  }
+
+  private async cacheImage(
+    attachmentKey: string,
+    imageMessage: proto.Message.IImageMessage,
+    fallbackContentType: string,
+    width?: number,
+    height?: number
+  ): Promise<CachedImage | null> {
+    if (this.imageCache.has(attachmentKey)) {
+      return this.imageCache.get(attachmentKey)!
+    }
+
+    const cachedEntry = this.mediaIndex.get(attachmentKey)
+    if (cachedEntry) {
+      const filepath = join(this.mediaCacheDir, cachedEntry.filename)
+      if (existsSync(filepath)) {
+        try {
+          const buffer = readFileSync(filepath)
+          const cached: CachedImage = {
+            url: attachmentKey,
+            data: buffer,
+            mediaType: cachedEntry.mediaType,
+            hash: cachedEntry.filename.split('.')[0] || '',
+            width: cachedEntry.width,
+            height: cachedEntry.height,
+            tokenEstimate: cachedEntry.tokenEstimate,
+          }
+          this.imageCache.set(attachmentKey, cached)
+          return cached
+        } catch (error) {
+          console.warn('Failed to read cached WhatsApp image:', error)
+        }
+      }
+    }
+
+    try {
+      const stream = await downloadContentFromMessage(imageMessage, 'image')
+      const buffer = await toBuffer(stream)
+      const detectedType = this.detectImageType(buffer)
+      const mediaType = detectedType || imageMessage.mimetype || fallbackContentType
+
+      const hash = createHash('sha256').update(buffer).digest('hex')
+      const ext = mediaType.split('/')[1] || 'jpg'
+      const filename = `${hash}.${ext}`
+      const filepath = join(this.mediaCacheDir, filename)
+
+      mkdirSync(this.mediaCacheDir, { recursive: true })
+      if (!existsSync(filepath)) {
+        writeFileSync(filepath, buffer)
+      }
+
+      const safeWidth = width && width > 0 ? width : 1024
+      const safeHeight = height && height > 0 ? height : 1024
+      const maxDim = 1568
+      const scale = Math.min(1, maxDim / Math.max(safeWidth, safeHeight))
+      const scaledWidth = Math.floor(safeWidth * scale)
+      const scaledHeight = Math.floor(safeHeight * scale)
+      const tokenEstimate = Math.ceil((scaledWidth * scaledHeight) / 750)
+
+      const cached: CachedImage = {
+        url: attachmentKey,
+        data: buffer,
+        mediaType,
+        hash,
+        width: scaledWidth,
+        height: scaledHeight,
+        tokenEstimate,
+      }
+
+      this.imageCache.set(attachmentKey, cached)
+      this.mediaIndex.set(attachmentKey, {
+        filename,
+        mediaType,
+        width: scaledWidth,
+        height: scaledHeight,
+        tokenEstimate,
+      })
+      this.mediaIndexDirty = true
+
+      return cached
+    } catch (error) {
+      console.warn('Failed to cache WhatsApp image:', error)
+      return null
+    }
+  }
+
+  private async cacheDocument(
+    attachmentKey: string,
+    messageId: string,
+    documentMessage: proto.Message.IDocumentMessage,
+    contentType: string,
+    size: number,
+    filename: string
+  ): Promise<CachedDocument | null> {
+    const cached = this.documentCache.get(attachmentKey)
+    if (cached) {
+      return cached
+    }
+
+    if (size > MAX_TEXT_ATTACHMENT_BYTES * 4) {
+      return null
+    }
+
+    try {
+      const stream = await downloadContentFromMessage(documentMessage, 'document')
+      let buffer = await toBuffer(stream)
+      let truncated = false
+
+      if (buffer.length > MAX_TEXT_ATTACHMENT_BYTES) {
+        buffer = buffer.slice(0, MAX_TEXT_ATTACHMENT_BYTES)
+        truncated = true
+      }
+
+      const text = buffer.toString('utf-8')
+      const document: CachedDocument = {
+        messageId,
+        url: attachmentKey,
+        filename,
+        contentType,
+        size,
+        text,
+        truncated,
+      }
+
+      this.documentCache.set(attachmentKey, document)
+      this.documentIndexDirty = true
+      return document
+    } catch (error) {
+      console.warn('Failed to cache WhatsApp document:', error)
+      return null
+    }
   }
 
   // ============================================================================

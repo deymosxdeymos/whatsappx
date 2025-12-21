@@ -1,83 +1,250 @@
 /**
- * WhatsApp Bot - Standalone entry point
- * 
- * This is a minimal standalone WhatsApp bot that can be used independently
- * or integrated with the Chapter3 framework.
+ * WhatsApp Bot - AgentLoop entry point
  */
 
+import { existsSync } from 'fs'
+import { dirname, join, resolve } from 'path'
+import { fileURLToPath, pathToFileURL } from 'url'
 import { EventQueue } from './event-queue.js'
 import { WhatsAppConnector } from './connector.js'
 
-async function main() {
-  const configPath = process.env.CONFIG_PATH || './config'
-  const queue = new EventQueue()
-  const connector = new WhatsAppConnector(queue, configPath)
+type Constructor<T> = new (...args: unknown[]) => T
 
-  console.log('Starting WhatsApp bot...')
-  await connector.start()
+type AgentLoopLike = {
+  run: () => Promise<void>
+  stop: () => void
+  setBotUserId: (userId: string) => void
+}
 
-  // Wait for connection
-  let attempts = 0
-  const maxAttempts = 120 // 2 minutes for QR scan
-  
-  while (!connector.getBotUserId() && attempts < maxAttempts) {
-    await new Promise(resolve => setTimeout(resolve, 1000))
-    attempts++
+type ConfigSystemLike = {
+  loadVendors: () => Record<string, { config?: Record<string, string> }>
+}
+
+type LLMMiddlewareLike = {
+  setVendorConfigs: (configs: Record<string, { config?: Record<string, string> }>) => void
+  registerProvider: (provider: unknown, vendorName: string) => void
+}
+
+type ToolSystemLike = {
+  close: () => Promise<void>
+}
+
+type ApiServerLike = {
+  start: () => Promise<void>
+  stop: () => Promise<void>
+}
+
+type LoggerLike = {
+  info: (data: unknown, msg?: string) => void
+  warn: (data: unknown, msg?: string) => void
+  error: (data: unknown, msg?: string) => void
+  fatal: (data: unknown, msg?: string) => void
+}
+
+type AgentLoopModule = { AgentLoop: Constructor<AgentLoopLike> }
+type ChannelStateManagerModule = { ChannelStateManager: Constructor<unknown> }
+type ConfigSystemModule = { ConfigSystem: Constructor<ConfigSystemLike> }
+type ContextBuilderModule = { ContextBuilder: Constructor<unknown> }
+type LLMMiddlewareModule = { LLMMiddleware: Constructor<LLMMiddlewareLike> }
+type AnthropicModule = { AnthropicProvider: Constructor<unknown> }
+type OpenAIModule = { OpenAIProvider: Constructor<unknown> }
+type OpenAICompletionsModule = { OpenAICompletionsProvider: Constructor<unknown> }
+type OpenRouterModule = { OpenRouterProvider: Constructor<unknown> }
+type ToolSystemModule = { ToolSystem: Constructor<ToolSystemLike> }
+type ApiServerModule = { ApiServer: Constructor<ApiServerLike> }
+type LoggerModule = { logger: LoggerLike }
+
+const packageDir = dirname(fileURLToPath(import.meta.url))
+const rootDir = resolve(packageDir, '../../..')
+
+const resolveCorePath = (modulePath: string): string => {
+  const distPath = join(rootDir, 'dist', modulePath)
+  if (existsSync(distPath)) {
+    return distPath
   }
 
-  const botUserId = connector.getBotUserId()
-  if (!botUserId) {
-    throw new Error('Failed to connect to WhatsApp - QR code not scanned in time')
+  const srcPath = join(rootDir, 'src', modulePath)
+  if (existsSync(srcPath)) {
+    return srcPath
   }
 
-  console.log(`WhatsApp bot connected as +${botUserId}`)
+  if (modulePath.endsWith('.js')) {
+    const tsPath = join(rootDir, 'src', modulePath.replace(/\.js$/, '.ts'))
+    if (existsSync(tsPath)) {
+      return tsPath
+    }
 
-  // Simple message loop
-  const processMessages = async () => {
-    while (true) {
-      const batch = queue.pollBatch()
-      
-      for (const event of batch) {
-        if (event.type === 'message') {
-          const data = event.data as {
-            content: string
-            mentions?: Set<string>
-          }
-          
-          // Check if bot is mentioned
-          const mentionsBot = data.mentions?.has(botUserId)
-          
-          if (mentionsBot) {
-            console.log(`Received mention in ${event.channelId}: ${data.content}`)
-            
-            // Echo back for testing
-            await connector.sendMessage(
-              event.channelId,
-              `Received: ${data.content}`,
-              (event.data as { id: string }).id
-            )
-          }
-        }
-      }
-      
-      await new Promise(resolve => setTimeout(resolve, 100))
+    const tsxPath = join(rootDir, 'src', modulePath.replace(/\.js$/, '.tsx'))
+    if (existsSync(tsxPath)) {
+      return tsxPath
     }
   }
 
-  // Handle shutdown
-  const shutdown = async (signal: string) => {
-    console.log(`Shutting down (${signal})...`)
-    await connector.close()
-    process.exit(0)
+  return srcPath
+}
+
+const importCore = async <T>(modulePath: string): Promise<T> => {
+  const resolved = resolveCorePath(modulePath)
+  return import(pathToFileURL(resolved).href) as Promise<T>
+}
+
+async function main() {
+  const { logger } = await importCore<LoggerModule>('utils/logger.js')
+
+  try {
+    logger.info('Starting WhatsApp bot with AgentLoop')
+
+    const emsPath = process.env.EMS_PATH
+    const botNameOverride = process.env.BOT_NAME
+
+    let configPath = process.env.CONFIG_PATH || './config'
+    if (emsPath && botNameOverride) {
+      configPath = emsPath
+    }
+
+    const toolsPath = process.env.TOOLS_PATH || './tools'
+    const cachePath = process.env.CACHE_PATH || './cache'
+
+    const { AgentLoop } = await importCore<AgentLoopModule>('agent/loop.js')
+    const { ChannelStateManager } = await importCore<ChannelStateManagerModule>('agent/state-manager.js')
+    const { ConfigSystem } = await importCore<ConfigSystemModule>('config/system.js')
+    const { ContextBuilder } = await importCore<ContextBuilderModule>('context/builder.js')
+    const { LLMMiddleware } = await importCore<LLMMiddlewareModule>('llm/middleware.js')
+    const { AnthropicProvider } = await importCore<AnthropicModule>('llm/providers/anthropic.js')
+    const { OpenAIProvider } = await importCore<OpenAIModule>('llm/providers/openai.js')
+    const { OpenAICompletionsProvider } = await importCore<OpenAICompletionsModule>('llm/providers/openai-completions.js')
+    const { OpenRouterProvider } = await importCore<OpenRouterModule>('llm/providers/openrouter.js')
+    const { ToolSystem } = await importCore<ToolSystemModule>('tools/system.js')
+    const { ApiServer } = await importCore<ApiServerModule>('api/server.js')
+
+    const queue = new EventQueue()
+    const stateManager = new ChannelStateManager()
+    const configSystem = new ConfigSystem(configPath)
+    const contextBuilder = new ContextBuilder()
+    const llmMiddleware = new LLMMiddleware()
+    const toolSystem = new ToolSystem(toolsPath)
+
+    const vendorConfigs = configSystem.loadVendors()
+    llmMiddleware.setVendorConfigs(vendorConfigs)
+
+    for (const [vendorName, vendorConfig] of Object.entries(vendorConfigs)) {
+      const config = vendorConfig.config
+
+      if (config?.anthropic_api_key) {
+        const provider = new AnthropicProvider(config.anthropic_api_key)
+        llmMiddleware.registerProvider(provider, vendorName)
+        logger.info({ vendorName }, 'Registered Anthropic provider')
+      }
+
+      if (config?.openai_api_key) {
+        const baseUrl = config.openai_base_url || config.api_base
+        if (!baseUrl) {
+          logger.warn({ vendorName }, 'Skipping OpenAI vendor without api_base')
+        } else {
+          const provider = new OpenAIProvider({
+            apiKey: config.openai_api_key,
+            baseUrl,
+          })
+          llmMiddleware.registerProvider(provider, vendorName)
+          logger.info({ vendorName, baseUrl }, 'Registered OpenAI provider')
+        }
+      }
+
+      if (config?.openai_completions_api_key) {
+        const baseUrl = config.openai_completions_base_url || config.openai_base_url || config.api_base
+        if (!baseUrl) {
+          logger.warn({ vendorName }, 'Skipping OpenAI Completions vendor without base_url')
+        } else {
+          const provider = new OpenAICompletionsProvider({
+            apiKey: config.openai_completions_api_key,
+            baseUrl,
+          })
+          llmMiddleware.registerProvider(provider, vendorName)
+          logger.info({ vendorName, baseUrl }, 'Registered OpenAI Completions provider (base model)')
+        }
+      }
+
+      if (config?.openrouter_api_key) {
+        const baseUrl = config.openrouter_base_url || 'https://openrouter.ai/api/v1'
+        const provider = new OpenRouterProvider({
+          apiKey: config.openrouter_api_key,
+          baseUrl,
+        })
+        llmMiddleware.registerProvider(provider, vendorName)
+        logger.info({ vendorName, baseUrl }, 'Registered OpenRouter provider')
+      }
+    }
+
+    const connector = new WhatsAppConnector(queue, configPath)
+    await connector.start()
+
+    let attempts = 0
+    const maxAttempts = 120
+    while (!connector.getBotUserId() && attempts < maxAttempts) {
+      await new Promise(resolve => setTimeout(resolve, 1000))
+      attempts++
+    }
+
+    const botUserId = connector.getBotUserId()
+    if (!botUserId) {
+      throw new Error('Failed to connect to WhatsApp - QR code not scanned in time')
+    }
+
+    const botName = botNameOverride || botUserId
+    logger.info({ botName, botUserId }, 'WhatsApp bot identity established')
+
+    const agentLoop = new AgentLoop(
+      botName,
+      queue,
+      connector,
+      stateManager,
+      configSystem,
+      contextBuilder,
+      llmMiddleware,
+      toolSystem,
+      cachePath
+    )
+
+    agentLoop.setBotUserId(botUserId)
+
+    let apiServer: ApiServerLike | null = null
+    const apiPort = process.env.API_PORT ? parseInt(process.env.API_PORT) : 3000
+    const apiBearerToken = process.env.API_BEARER_TOKEN
+
+    if (apiBearerToken) {
+      apiServer = new ApiServer(
+        { port: apiPort, bearerToken: apiBearerToken },
+        connector
+      )
+      await apiServer.start()
+    } else {
+      logger.info('API server disabled (no API_BEARER_TOKEN set)')
+    }
+
+    const shutdown = async (signal: string) => {
+      logger.info({ signal }, 'Shutting down')
+
+      agentLoop.stop()
+      if (apiServer) {
+        await apiServer.stop()
+      }
+      await connector.close()
+      await toolSystem.close()
+
+      process.exit(0)
+    }
+
+    process.on('SIGINT', () => shutdown('SIGINT'))
+    process.on('SIGTERM', () => shutdown('SIGTERM'))
+
+    await agentLoop.run()
+  } catch (error) {
+    logger.fatal({ error }, 'Fatal error')
+    process.exit(1)
   }
-
-  process.on('SIGINT', () => shutdown('SIGINT'))
-  process.on('SIGTERM', () => shutdown('SIGTERM'))
-
-  await processMessages()
 }
 
 main().catch((error) => {
-  console.error('Fatal error:', error)
+  console.error('Unhandled error:', error)
   process.exit(1)
 })

@@ -10,7 +10,8 @@ WhatsApp bot connector for the Chapter3 framework.
 - Typing indicators
 - Reactions
 - Reply chains
-- File attachments
+- AgentLoop entry point (same pipeline as Discord)
+- Image and text attachment context caching
 
 ## Usage
 
@@ -23,25 +24,19 @@ npm run dev
 ```
 
 Scan the QR code with WhatsApp to connect.
+Ensure Chapter3 config files are available under `./config`.
 
 ### With Chapter3 Framework
 
-```typescript
-import { WhatsAppConnector, EventQueue } from '@chapterx/whatsapp-bot'
+The connector mirrors the Discord interface. If you wire AgentLoop manually, follow the same pattern as `src/main.ts` and treat the connector as compatible with the Discord connector types.
 
-const queue = new EventQueue()
-const connector = new WhatsAppConnector(queue, './config')
+## .history Support
 
-await connector.start()
+`.history` uses the same block format as Discord, but only works within the current chat.
 
-// Use with AgentLoop
-const agentLoop = new AgentLoop(
-  'whatsapp-bot',
-  queue,
-  connector as any,  // Interface compatible
-  // ... other dependencies
-)
-```
+- Use `last: reply` to anchor history to the quoted message.
+- Use `last: here` to anchor history to the `.history` message itself.
+- Omit `last:` to clear history before the command.
 
 ## Configuration
 
@@ -79,5 +74,6 @@ model: claude-sonnet-4-20250514
 - No webhooks (simulated with prefixed messages)
 - Delete only works for bot's own messages
 - Mentions use @phone format instead of @user_id
-- No pinned messages (uses file-based config instead)
+- No pin support (uses file-based config instead)
+- `.history` cannot jump across chats
 - Limited history (relies on local cache)
