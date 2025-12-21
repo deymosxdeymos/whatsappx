@@ -54,6 +54,14 @@ export class MessageStore {
     return [...msgs]  // Return copy
   }
 
+  /**
+   * Get all messages across all chats
+   * Used for seeding bot message IDs on startup
+   */
+  getAllMessages(): Map<string, WhatsAppMessage[]> {
+    return this.messages
+  }
+
   getMessage(chatId: string, messageId: string): WhatsAppMessage | undefined {
     const msgs = this.messages.get(chatId) || []
     return msgs.find(m => m.id === messageId)

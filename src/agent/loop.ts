@@ -66,6 +66,17 @@ export class AgentLoop {
   }
 
   /**
+   * Seed bot message IDs from connector (for persistence across restarts)
+   * Call this after connector is initialized to restore reply detection
+   */
+  seedBotMessageIds(messageIds: string[]): void {
+    for (const id of messageIds) {
+      this.botMessageIds.add(id)
+    }
+    logger.info({ count: messageIds.length }, 'Seeded bot message IDs from connector')
+  }
+
+  /**
    * Start the agent loop
    */
   async run(): Promise<void> {

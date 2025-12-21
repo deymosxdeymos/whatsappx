@@ -14,6 +14,7 @@ type AgentLoopLike = {
   run: () => Promise<void>
   stop: () => void
   setBotUserId: (userId: string) => void
+  seedBotMessageIds: (messageIds: string[]) => void
 }
 
 type ConfigSystemLike = {
@@ -226,6 +227,12 @@ async function main() {
     )
 
     agentLoop.setBotUserId(botUserId)
+
+    // Seed bot message IDs from persisted message store for reply detection
+    const botMessageIds = connector.getBotMessageIds()
+    if (botMessageIds.length > 0) {
+      agentLoop.seedBotMessageIds(botMessageIds)
+    }
 
     let apiServer: ApiServerLike | null = null
     const apiPort = process.env.API_PORT ? parseInt(process.env.API_PORT) : 3000

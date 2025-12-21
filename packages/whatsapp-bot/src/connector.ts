@@ -241,6 +241,23 @@ export class WhatsAppConnector {
     return this.botJid || 'unknown@s.whatsapp.net'
   }
 
+  /**
+   * Get all bot message IDs from the message store
+   * Used to seed AgentLoop's botMessageIds for reply detection after restart
+   */
+  getBotMessageIds(): string[] {
+    const allMessages = this.messageStore.getAllMessages()
+    const botMessageIds: string[] = []
+    for (const messages of allMessages.values()) {
+      for (const msg of messages) {
+        if (msg.isFromMe) {
+          botMessageIds.push(msg.id)
+        }
+      }
+    }
+    return botMessageIds
+  }
+
   // ============================================================================
   // Event Handlers
   // ============================================================================
@@ -1132,11 +1149,14 @@ export class WhatsAppConnector {
         
         console.log(`[sendMessage] Chunk ${i}, quoted=${!!quoted}, chunkMentions=${chunkMentions.length}`)
         
-        const result = await this.socket.sendMessage(channelId, {
-          text: chunk,
-          mentions: chunkMentions.length > 0 ? chunkMentions : undefined,
-          ...(quoted && { quoted })
-        })
+        const result = await this.socket.sendMessage(
+          channelId,
+          {
+            text: chunk,
+            mentions: chunkMentions.length > 0 ? chunkMentions : undefined,
+          },
+          quoted ? { quoted } : undefined
+        )
 
         if (result?.key?.id) {
           messageIds.push(result.key.id)
