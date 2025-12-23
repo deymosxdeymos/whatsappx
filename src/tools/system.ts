@@ -511,6 +511,9 @@ export class ToolSystem {
           config: this.pluginContext.config || {},
           sendMessage: this.pluginContext.sendMessage || (async () => []),
           pinMessage: this.pluginContext.pinMessage || (async () => {}),
+          // Sticker support (WhatsApp only)
+          listStickers: this.pluginContext.listStickers,
+          sendSticker: this.pluginContext.sendSticker,
         }
         
         let result = await pluginHandler(call.input, context)

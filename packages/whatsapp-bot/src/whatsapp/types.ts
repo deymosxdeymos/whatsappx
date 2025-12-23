@@ -12,6 +12,18 @@ export interface CachedImage {
   tokenEstimate?: number
 }
 
+export interface CachedSticker {
+  hash: string
+  filepath: string
+  sender: string
+  senderName: string
+  chatId: string
+  timestamp: Date
+  isAnimated: boolean
+  // Context: surrounding messages to help understand when/why the sticker was used
+  context?: string
+}
+
 export interface CachedDocument {
   messageId: string
   url: string
@@ -41,7 +53,8 @@ export interface WhatsAppMessage {
   id: string
   chatId: string  // JID (e.g., "1234567890@s.whatsapp.net" or "group@g.us")
   sender: string  // JID of sender
-  senderName: string
+  senderName: string  // Display name (pushName or contact name)
+  senderPhone: string  // Phone number for fallback
   content: string
   timestamp: Date
   isFromMe: boolean

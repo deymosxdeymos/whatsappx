@@ -1,37 +1,65 @@
-# WhatsApp Bot - TODO
+# WhatsApp Bot TODO
 
-Status: **FUNCTIONAL** (basic use cases)
+## Make the Bot Feel More Human in Groups
 
-The WhatsApp connector mirrors the Discord connector interface and is ready for standard conversational use.
+### Stickers
 
-## Completed
+- [x] **Read stickers** - Download and cache stickers when group members send them
+  - Save to `cache/whatsapp-messages/stickers/{hash}.webp`
+  - Store metadata: sender, chat, timestamp, context (surrounding messages)
+  - Build searchable sticker library
+  - Indexed in `sticker-index.json`
 
-- [x] AgentLoop integration via `main.ts`
-- [x] Image download/caching in `fetchContext()`
-- [x] Document/attachment handling
-- [x] `.history` command support (within same chat)
-- [x] Reply chain depth tracking (prevents bot loops)
-- [x] Mention detection (`message.mentions` as `Set<string>`)
-- [x] Typing indicators via presence updates
-- [x] Reactions
-- [x] Message caching (local file-based, 500 per chat)
-- [x] Per-chat config at `config/chats/<chat_id_hash>.yaml`
+- [x] **Send stickers** - Add `sendSticker()` method to connector
+  - Accept sticker by hash/id from library
+  - `sendSticker(channelId, hash)` - send from library
+  - `sendStickerFromFile(channelId, source)` - send from file/buffer
 
-## Platform Limitations (Not Bugs)
+- [x] **Plugin: `sticker`** - Let agent pick and send stickers
+  - `list_stickers` - List available stickers with context/description
+  - `send_sticker` - Send a sticker by hash
+  - Enable with `tools_enabled: true` and `plugins: [sticker]` in bot config
 
-These are inherent WhatsApp limitations, not implementation gaps:
+### Polls
 
-| Feature | Discord | WhatsApp | Notes |
-|---------|---------|----------|-------|
-| `pinMessage()` | Works | Stub | WhatsApp has no equivalent API |
-| `getParentChannelId()` | Works | Always `undefined` | WhatsApp has no threads |
-| `sendWebhook()` | Works | Fallback | Uses `*username*:` prefix |
-| `deleteMessage()` | Any message | Own only | WhatsApp API restriction |
-| Cross-chat `.history` | Works | Not supported | No channel hierarchy |
-| Message history depth | Unlimited (API fetch) | 500 cached | Local cache limitation |
+- [ ] **Send polls** - Add `sendPoll()` method to connector
+  - Options: name, choices[], selectableCount (single/multi)
+  - Handle poll results/updates
 
-## Remaining Tasks
+- [ ] **MCP tool: `create_poll`** - Let agent create polls
+  - Use for decisions, gathering opinions, voting
 
-- [ ] Add integration tests
-- [ ] Consider increasing message cache limit (currently 500)
-- [ ] Evaluate if cross-chat `.history` is feasible via JID resolution
+### Location Sharing
+
+- [ ] **Send location** - Add `sendLocation()` method to connector
+  - Options: latitude, longitude, name, address
+
+- [ ] **MCP tool: `send_location`** - Let agent share places
+  - Integrate with search to find places by name
+
+### Reactions
+
+- [ ] **MCP tool: `react_to_message`** - Expose existing `addReaction()`
+  - Agent can react with emoji to messages
+  - More natural than always typing responses
+
+### GIFs (Low Priority)
+
+- [ ] **Send GIFs** - Via video with `gifPlayback: true` flag
+  - Requires video file, not just URL
+  - Lower priority - stickers cover most use cases
+
+---
+
+## Technical Debt
+
+- [ ] Increase default `maxMessagesPerChat` from 500 to 1000+
+- [ ] Add `.config` command that persists to YAML file (like Discord pinned configs)
+- [ ] Group admin check for `authorized_roles` equivalent
+- [ ] Comprehensive logging parity with Discord connector
+
+## Not Feasible (Platform Limitations)
+
+- Cross-chat `.history` - WhatsApp doesn't support fetching messages from other chats
+- Programmatic message pinning - WhatsApp doesn't support this via API
+- Buttons/Lists - Deprecated by WhatsApp for non-business accounts

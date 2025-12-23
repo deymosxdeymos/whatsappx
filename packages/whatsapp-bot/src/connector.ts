@@ -12,6 +12,7 @@
 import { WASocket, proto, MiscMessageGenerationOptions, downloadContentFromMessage, extractMessageContent, toBuffer } from '@whiskeysockets/baileys'
 import { EventQueue } from './event-queue.js'
 import { Event } from './types.js'
+import { retryWhatsApp } from './utils/retry.js'
 import {
   WhatsAppConfig,
   WhatsAppMessage,
@@ -19,6 +20,7 @@ import {
   WhatsAppContext,
   CachedImage,
   CachedDocument,
+  CachedSticker,
   WhatsAppAttachment,
 } from './whatsapp/types.js'
 import { createAuthenticatedSocket } from './whatsapp/auth.js'
@@ -37,6 +39,17 @@ interface MediaCacheEntry {
   width?: number
   height?: number
   tokenEstimate?: number
+}
+
+interface StickerIndexEntry {
+  hash: string
+  filepath: string
+  sender: string
+  senderName: string
+  chatId: string
+  timestamp: string
+  isAnimated: boolean
+  context?: string
 }
 
 export interface FetchContextParams {
@@ -66,6 +79,18 @@ export class WhatsAppConnector {
   private mediaCacheDir: string
   private mediaIndexPath: string
   private documentIndexPath: string
+  
+  // Sticker cache
+  private stickerIndex = new Map<string, StickerIndexEntry>()
+  private stickerIndexDirty = false
+  private stickerCacheDir: string
+  private stickerIndexPath: string
+  
+  // Name cache: phone/JID → display name (from pushName or group metadata)
+  private nameCache = new Map<string, string>()
+  private nameCachePath: string
+  private nameCacheDirty = false
+  private fetchedGroupNames = new Set<string>()  // Track groups we've already fetched metadata for
 
   constructor(
     private queue: EventQueue,
@@ -80,8 +105,13 @@ export class WhatsAppConnector {
     this.mediaCacheDir = join(this.config.messageCache.persistPath, 'media')
     this.mediaIndexPath = join(this.config.messageCache.persistPath, 'media-index.json')
     this.documentIndexPath = join(this.config.messageCache.persistPath, 'document-index.json')
+    this.nameCachePath = join(this.config.messageCache.persistPath, 'name-cache.json')
+    this.stickerCacheDir = join(this.config.messageCache.persistPath, 'stickers')
+    this.stickerIndexPath = join(this.config.messageCache.persistPath, 'sticker-index.json')
     this.loadMediaIndex()
     this.loadDocumentIndex()
+    this.loadNameCache()
+    this.loadStickerIndex()
   }
 
   private loadConfig(): WhatsAppConfig {
@@ -209,6 +239,14 @@ export class WhatsAppConnector {
       this.saveDocumentIndex()
       this.documentIndexDirty = false
     }
+    if (this.nameCacheDirty) {
+      this.saveNameCache()
+      this.nameCacheDirty = false
+    }
+    if (this.stickerIndexDirty) {
+      this.saveStickerIndex()
+      this.stickerIndexDirty = false
+    }
     if (this.socket) {
       try {
         this.socket.ev.removeAllListeners('connection.update')
@@ -285,6 +323,13 @@ export class WhatsAppConnector {
       if (stored > 0) {
         console.log(`   Stored ${stored} messages in cache`)
       }
+      
+      // Save name cache after processing history (may have learned new names from pushName)
+      if (this.nameCacheDirty) {
+        this.saveNameCache()
+        this.nameCacheDirty = false
+        console.log(`   Updated name cache (${this.nameCache.size} entries)`)
+      }
     })
 
     this.socket.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -328,14 +373,38 @@ export class WhatsAppConnector {
     if (chatId === 'status@broadcast') return null
     
     const content = this.extractTextContent(msg.message || {})
-    const senderJid = msg.key.participant || msg.key.remoteJid
     const isFromMe = msg.key.fromMe || false
+    
+    // For group messages, participant must be set to know the actual sender
+    // If missing, we can't attribute the message properly - skip it unless it's from us
+    let senderJid: string
+    if (isGroupMessage(chatId)) {
+      if (msg.key.participant) {
+        senderJid = msg.key.participant
+      } else if (isFromMe && this.botJid) {
+        senderJid = this.botJid
+      } else {
+        // Can't determine sender in group - skip this message
+        return null
+      }
+    } else {
+      // DM - sender is the chat JID (the other person) or bot if fromMe
+      senderJid = isFromMe ? (this.botJid || chatId) : chatId
+    }
+    
+    const phone = parseJid(senderJid).phone
+    
+    // Update name cache if pushName is available
+    if (msg.pushName) {
+      this.updateNameCache(senderJid, msg.pushName)
+    }
     
     return {
       id: msg.key.id,
       chatId,
       sender: senderJid,
-      senderName: msg.pushName || parseJid(senderJid).phone,
+      senderName: this.getDisplayName(senderJid, msg.pushName ?? undefined),
+      senderPhone: phone,
       content: content || '',
       timestamp: this.parseTimestamp(msg.messageTimestamp),
       isFromMe,
@@ -370,14 +439,44 @@ export class WhatsAppConnector {
     }
 
     const content = this.extractTextContent(msg.message)
-    const senderJid = msg.key.participant || msg.key.remoteJid!
     const isFromMe = msg.key.fromMe || false
+    
+    // Determine sender JID properly for groups vs DMs
+    let senderJid: string
+    if (isGroupMessage(chatId)) {
+      if (msg.key.participant) {
+        senderJid = msg.key.participant
+      } else if (isFromMe && this.botJid) {
+        senderJid = this.botJid
+      } else {
+        // Can't determine sender in group - skip
+        console.warn(`Skipping group message without participant: ${msg.key.id}`)
+        return
+      }
+    } else {
+      senderJid = isFromMe ? (this.botJid || chatId) : chatId
+    }
+    
+    const phone = parseJid(senderJid).phone
+
+    // Update name cache with pushName (this is the best source of display names)
+    if (msg.pushName) {
+      this.updateNameCache(senderJid, msg.pushName)
+    }
+
+    // Fetch group participant names on first message from a group
+    if (isGroupMessage(chatId) && !this.fetchedGroupNames.has(chatId)) {
+      this.fetchedGroupNames.add(chatId)
+      // Fire and forget - don't block message processing
+      this.fetchGroupParticipantNames(chatId).catch(() => {})
+    }
 
     const waMessage: WhatsAppMessage = {
       id: msg.key.id!,
       chatId,
       sender: senderJid,
-      senderName: msg.pushName || parseJid(senderJid).phone,
+      senderName: this.getDisplayName(senderJid, msg.pushName ?? undefined),
+      senderPhone: phone,
       content: content || '',
       timestamp: this.parseTimestamp(msg.messageTimestamp),
       isFromMe,
@@ -387,10 +486,16 @@ export class WhatsAppConnector {
 
     this.messageStore.add(waMessage)
 
+    // Cache stickers from incoming messages (async, non-blocking)
+    const normalized = extractMessageContent(msg.message) || msg.message
+    if (normalized.stickerMessage && !isFromMe) {
+      this.cacheSticker(msg, waMessage).catch((e) => {
+        console.warn('Failed to cache sticker:', e)
+      })
+    }
+
     if (isFromMe) return
     if (!content) return
-
-    const normalized = extractMessageContent(msg.message) || msg.message
     const mentionCandidates = [
       normalized.extendedTextMessage?.contextInfo?.mentionedJid,
       normalized.imageMessage?.contextInfo?.mentionedJid,
@@ -514,7 +619,19 @@ export class WhatsAppConnector {
     const addedImages = new Set<string>()
     const addedDocuments = new Set<string>()
 
+    // Build message map for reply lookup (like Discord does)
+    const messageMap = new Map<string, WhatsAppMessage>()
     for (const message of window) {
+      messageMap.set(message.id, message)
+    }
+
+    for (const message of window) {
+      // Skip messages with invalid senders (group JID used as sender)
+      // This can happen with old cached messages before the fix
+      if (isGroupMessage(message.chatId) && message.sender === message.chatId) {
+        continue
+      }
+      
       const { attachments, imageResults, documentResults } = await this.collectAttachments(message)
 
       for (const image of imageResults) {
@@ -532,6 +649,25 @@ export class WhatsAppConnector {
         }
       }
 
+      // Add <reply:@username> prefix like Discord does
+      // This helps the LLM understand conversation threading
+      // Use display names instead of phone numbers for better LLM understanding
+      let content = message.content
+      if (message.quotedMessageId && !message.isFromMe) {
+        const quotedMsg = messageMap.get(message.quotedMessageId)
+          || this.messageStore.getMessage(message.chatId, message.quotedMessageId)
+        if (quotedMsg) {
+          // Use display name from cache, fallback to stored senderName, then phone
+          const replyToName = this.getDisplayName(quotedMsg.sender, quotedMsg.senderName)
+          content = `<reply:@${replyToName}> ${content}`
+        } else {
+          content = `<reply:@someone> ${content}`
+        }
+      }
+
+      // Use name cache to get best display name (may have been updated since message was stored)
+      const displayName = this.getDisplayName(message.sender, message.senderName)
+      
       discordMessages.push({
         id: message.id,
         channelId: message.chatId,
@@ -539,10 +675,10 @@ export class WhatsAppConnector {
         author: {
           id: message.sender,
           username: parseJid(message.sender).phone,
-          displayName: message.senderName,
+          displayName,
           bot: message.isFromMe,
         },
-        content: message.content,
+        content,
         timestamp: message.timestamp,
         attachments,
         reactions: [],
@@ -789,46 +925,71 @@ export class WhatsAppConnector {
   /**
    * Resolve mentions in outgoing messages.
    * Converts @username or @displayName to @phone format and returns JIDs for WhatsApp API.
-   * Similar to Discord's resolveMentions but for WhatsApp.
+   * Also handles malformed/hallucinated phone mentions from Claude.
    */
   private resolveMentionsForOutgoing(content: string, channelId: string): { text: string; mentions: string[] } {
     const mentions: string[] = []
     
-    // Build a map of display names / usernames to phone JIDs from recent messages
+    // Build maps of display names / usernames / phones to JIDs from recent messages
     const nameToJid = new Map<string, string>()
+    const phoneToJid = new Map<string, string>()
     const messages = this.messageStore.getMessages(channelId, 100)
     
     for (const msg of messages) {
       if (msg.sender) {
         const phone = parseJid(msg.sender).phone
-        // Map both the display name and phone to the JID
+        // Map display name to JID
         if (msg.senderName) {
           nameToJid.set(msg.senderName.toLowerCase(), msg.sender)
         }
+        // Map phone to JID
         if (phone) {
+          phoneToJid.set(phone, msg.sender)
           nameToJid.set(phone, msg.sender)
         }
       }
     }
 
-    // Pattern 1: @phone (already numeric) - just extract for mentions array
-    const phonePattern = /@(\d{10,15})/g
     let result = content
+
+    // Pattern 1: Malformed phone mentions like @+855 73899305445 or @+51 097360146468
+    // Claude sometimes hallucinates these - we need to either fix or remove them
+    const malformedPhonePattern = /@\+[\d\s]+/g
+    result = result.replace(malformedPhonePattern, (match) => {
+      // Extract just the digits
+      const digits = match.replace(/\D/g, '')
+      if (digits.length >= 10 && digits.length <= 15) {
+        // Check if this phone exists in our chat
+        const jid = phoneToJid.get(digits)
+        if (jid) {
+          if (!mentions.includes(jid)) {
+            mentions.push(jid)
+          }
+          return `@${digits}`
+        }
+      }
+      // Phone not found in chat - likely hallucinated, remove the mention
+      return match.replace('@', '')
+    })
+
+    // Pattern 2: Clean @phone (already numeric) - extract for mentions array
+    const phonePattern = /@(\d{10,15})/g
     let match
     
-    while ((match = phonePattern.exec(content)) !== null) {
+    while ((match = phonePattern.exec(result)) !== null) {
       const phone = match[1]
-      const jid = `${phone}@s.whatsapp.net`
-      if (!mentions.includes(jid)) {
+      if (!phone) continue
+      const jid = phoneToJid.get(phone)
+      if (jid && !mentions.includes(jid)) {
         mentions.push(jid)
       }
     }
 
-    // Pattern 2: @Name or @"Name with spaces" - resolve to phone and add to mentions
+    // Pattern 3: @Name or @"Name with spaces" - resolve to phone and add to mentions
     // Match @word or @"quoted string"
     const namePattern = /@([a-zA-Z][a-zA-Z0-9_]*|"[^"]+")/g
     
-    while ((match = namePattern.exec(content)) !== null) {
+    while ((match = namePattern.exec(result)) !== null) {
       let name = match[1]
       if (!name) continue
       
@@ -977,6 +1138,317 @@ export class WhatsAppConnector {
       writeFileSync(this.documentIndexPath, JSON.stringify(data, null, 2))
     } catch (error) {
       console.warn('Failed to save WhatsApp document cache:', error)
+    }
+  }
+
+  // ============================================================================
+  // Sticker Cache - Collects stickers from group chats for the agent to use
+  // ============================================================================
+
+  private loadStickerIndex(): void {
+    if (!existsSync(this.stickerIndexPath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.stickerIndexPath, 'utf-8')) as Record<string, StickerIndexEntry>
+      for (const [key, value] of Object.entries(parsed)) {
+        if (value && typeof value.hash === 'string') {
+          this.stickerIndex.set(key, value)
+        }
+      }
+      console.log(`Loaded ${this.stickerIndex.size} cached stickers`)
+    } catch (error) {
+      console.warn('Failed to load sticker index:', error)
+    }
+  }
+
+  private saveStickerIndex(): void {
+    try {
+      mkdirSync(dirname(this.stickerIndexPath), { recursive: true })
+      const data = Object.fromEntries(this.stickerIndex)
+      writeFileSync(this.stickerIndexPath, JSON.stringify(data, null, 2))
+    } catch (error) {
+      console.warn('Failed to save sticker index:', error)
+    }
+  }
+
+  /**
+   * Cache a sticker from an incoming message
+   */
+  private async cacheSticker(msg: proto.IWebMessageInfo, waMessage: WhatsAppMessage): Promise<void> {
+    const normalized = extractMessageContent(msg.message || {}) || msg.message
+    const stickerMessage = normalized?.stickerMessage
+    if (!stickerMessage) return
+
+    try {
+      const stream = await downloadContentFromMessage(stickerMessage, 'sticker')
+      const buffer = await toBuffer(stream)
+      
+      const hash = createHash('sha256').update(buffer).digest('hex')
+      
+      // Check if already cached
+      if (this.stickerIndex.has(hash)) {
+        return
+      }
+      
+      const isAnimated = stickerMessage.isAnimated || false
+      const filename = `${hash}.webp`
+      const filepath = join(this.stickerCacheDir, filename)
+      
+      mkdirSync(this.stickerCacheDir, { recursive: true })
+      if (!existsSync(filepath)) {
+        writeFileSync(filepath, buffer)
+      }
+      
+      // Build context from surrounding messages
+      const context = this.buildStickerContext(waMessage.chatId, waMessage.id)
+      
+      const entry: StickerIndexEntry = {
+        hash,
+        filepath: filename,
+        sender: waMessage.sender,
+        senderName: waMessage.senderName,
+        chatId: waMessage.chatId,
+        timestamp: waMessage.timestamp.toISOString(),
+        isAnimated,
+        context,
+      }
+      
+      this.stickerIndex.set(hash, entry)
+      this.stickerIndexDirty = true
+      
+      console.log(`Cached sticker ${hash.slice(0, 8)}... from ${waMessage.senderName} (${isAnimated ? 'animated' : 'static'})`)
+    } catch (error) {
+      console.warn('Failed to cache sticker:', error)
+    }
+  }
+
+  /**
+   * Build context string for a sticker (surrounding messages)
+   */
+  private buildStickerContext(chatId: string, stickerMessageId: string): string {
+    const messages = this.messageStore.getMessages(chatId, 50)
+    const idx = messages.findIndex(m => m.id === stickerMessageId)
+    if (idx < 0) return ''
+    
+    // Get 3 messages before and 1 after
+    const start = Math.max(0, idx - 3)
+    const end = Math.min(messages.length, idx + 2)
+    const contextMessages = messages.slice(start, end)
+    
+    return contextMessages
+      .filter(m => m.id !== stickerMessageId && m.content)
+      .map(m => `${m.senderName}: ${m.content.slice(0, 100)}`)
+      .join('\n')
+  }
+
+  /**
+   * Get all cached stickers with metadata
+   */
+  getStickers(): CachedSticker[] {
+    const stickers: CachedSticker[] = []
+    for (const entry of this.stickerIndex.values()) {
+      stickers.push({
+        hash: entry.hash,
+        filepath: join(this.stickerCacheDir, entry.filepath),
+        sender: entry.sender,
+        senderName: entry.senderName,
+        chatId: entry.chatId,
+        timestamp: new Date(entry.timestamp),
+        isAnimated: entry.isAnimated,
+        context: entry.context,
+      })
+    }
+    // Sort by timestamp, newest first
+    return stickers.sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
+  }
+
+  /**
+   * Get a sticker by hash
+   */
+  getSticker(hash: string): CachedSticker | undefined {
+    const entry = this.stickerIndex.get(hash)
+    if (!entry) return undefined
+    
+    return {
+      hash: entry.hash,
+      filepath: join(this.stickerCacheDir, entry.filepath),
+      sender: entry.sender,
+      senderName: entry.senderName,
+      chatId: entry.chatId,
+      timestamp: new Date(entry.timestamp),
+      isAnimated: entry.isAnimated,
+      context: entry.context,
+    }
+  }
+
+  /**
+   * Send a sticker by hash
+   */
+  async sendSticker(
+    channelId: string,
+    stickerHash: string,
+    replyToMessageId?: string
+  ): Promise<string[]> {
+    if (!this.socket) throw new Error('WhatsApp not connected')
+    
+    const sticker = this.getSticker(stickerHash)
+    if (!sticker) {
+      throw new Error(`Sticker not found: ${stickerHash}`)
+    }
+    
+    if (!existsSync(sticker.filepath)) {
+      throw new Error(`Sticker file not found: ${sticker.filepath}`)
+    }
+    
+    await this.delay(this.config.rateLimiting.minDelayMs)
+    
+    const buffer = readFileSync(sticker.filepath)
+    
+    const quoted = replyToMessageId 
+      ? await this.getQuotedMessage(channelId, replyToMessageId)
+      : undefined
+    
+    const result = await retryWhatsApp(async () => {
+      return this.socket!.sendMessage(channelId, {
+        sticker: buffer,
+        isAnimated: sticker.isAnimated,
+      }, quoted ? { quoted } : undefined)
+    })
+    
+    if (result?.key?.id) {
+      const botPhone = this.getBotUserId() || ''
+      const waMessage: WhatsAppMessage = {
+        id: result.key.id,
+        chatId: channelId,
+        sender: this.getBotJid(),
+        senderName: botPhone || 'Assistant',
+        senderPhone: botPhone,
+        content: `[Sticker: ${stickerHash.slice(0, 8)}...]`,
+        timestamp: new Date(),
+        isFromMe: true,
+      }
+      this.messageStore.add(waMessage)
+    }
+    
+    return result?.key?.id ? [result.key.id] : []
+  }
+
+  /**
+   * Send a sticker from a file path or buffer
+   */
+  async sendStickerFromFile(
+    channelId: string,
+    source: string | Buffer,
+    replyToMessageId?: string
+  ): Promise<string[]> {
+    if (!this.socket) throw new Error('WhatsApp not connected')
+    
+    await this.delay(this.config.rateLimiting.minDelayMs)
+    
+    const buffer = typeof source === 'string' ? readFileSync(source) : source
+    
+    const quoted = replyToMessageId 
+      ? await this.getQuotedMessage(channelId, replyToMessageId)
+      : undefined
+    
+    const result = await retryWhatsApp(async () => {
+      return this.socket!.sendMessage(channelId, {
+        sticker: buffer,
+      }, quoted ? { quoted } : undefined)
+    })
+    
+    return result?.key?.id ? [result.key.id] : []
+  }
+
+  // ============================================================================
+  // Name Cache - Maps phone/JID to display names for better LLM context
+  // ============================================================================
+
+  private loadNameCache(): void {
+    if (!existsSync(this.nameCachePath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.nameCachePath, 'utf-8')) as Record<string, string>
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === 'string' && value.trim()) {
+          this.nameCache.set(key, value)
+        }
+      }
+      console.log(`Loaded ${this.nameCache.size} cached display names`)
+    } catch (error) {
+      console.warn('Failed to load name cache:', error)
+    }
+  }
+
+  private saveNameCache(): void {
+    try {
+      mkdirSync(dirname(this.nameCachePath), { recursive: true })
+      const data = Object.fromEntries(this.nameCache)
+      writeFileSync(this.nameCachePath, JSON.stringify(data, null, 2))
+    } catch (error) {
+      console.warn('Failed to save name cache:', error)
+    }
+  }
+
+  /**
+   * Update name cache with a new mapping
+   * Only updates if the new name is "better" (non-phone, non-empty)
+   */
+  private updateNameCache(jidOrPhone: string, name: string): void {
+    if (!name || !name.trim()) return
+    
+    // Extract phone from JID for consistent key
+    const phone = jidOrPhone.includes('@') ? parseJid(jidOrPhone).phone : jidOrPhone
+    if (!phone) return
+    
+    // Don't cache if name looks like a phone number
+    if (/^\+?\d[\d\s-]{8,}$/.test(name.trim())) return
+    
+    const existing = this.nameCache.get(phone)
+    if (!existing || existing !== name) {
+      this.nameCache.set(phone, name.trim())
+      this.nameCacheDirty = true
+    }
+  }
+
+  /**
+   * Get display name for a JID/phone, falling back to phone number
+   */
+  private getDisplayName(jidOrPhone: string, fallbackName?: string): string {
+    const phone = jidOrPhone.includes('@') ? parseJid(jidOrPhone).phone : jidOrPhone
+    
+    // Try cache first
+    const cached = phone ? this.nameCache.get(phone) : undefined
+    if (cached) return cached
+    
+    // Use fallback if it's not a phone number
+    if (fallbackName && !/^\+?\d[\d\s-]{8,}$/.test(fallbackName.trim())) {
+      return fallbackName.trim()
+    }
+    
+    // Last resort: use phone number
+    return phone || jidOrPhone
+  }
+
+  /**
+   * Fetch and cache participant names from a group
+   */
+  private async fetchGroupParticipantNames(chatId: string): Promise<void> {
+    if (!this.socket || !isGroupMessage(chatId)) return
+    
+    try {
+      const metadata = await this.socket.groupMetadata(chatId)
+      for (const participant of metadata.participants) {
+        // participant.id is the JID, participant.name is optional
+        if (participant.name) {
+          this.updateNameCache(participant.id, participant.name)
+        }
+      }
+      if (this.nameCacheDirty) {
+        this.saveNameCache()
+        this.nameCacheDirty = false
+      }
+    } catch (e) {
+      // Group metadata fetch can fail for various reasons
+      console.warn(`Failed to fetch group metadata for ${chatId}:`, e)
     }
   }
 
@@ -1142,14 +1614,14 @@ export class WhatsAppConnector {
         return phone && chunk.includes(`@${phone}`)
       })
       
-      try {
-        const quoted = (replyToMessageId && i === 0) 
-          ? await this.getQuotedMessage(channelId, replyToMessageId)
-          : undefined
-        
-        console.log(`[sendMessage] Chunk ${i}, quoted=${!!quoted}, chunkMentions=${chunkMentions.length}`)
-        
-        const result = await this.socket.sendMessage(
+      const quoted = (replyToMessageId && i === 0) 
+        ? await this.getQuotedMessage(channelId, replyToMessageId)
+        : undefined
+      
+      console.log(`[sendMessage] Chunk ${i}, quoted=${!!quoted}, chunkMentions=${chunkMentions.length}`)
+      
+      const result = await retryWhatsApp(async () => {
+        return this.socket!.sendMessage(
           channelId,
           {
             text: chunk,
@@ -1157,29 +1629,29 @@ export class WhatsAppConnector {
           },
           quoted ? { quoted } : undefined
         )
+      })
 
-        if (result?.key?.id) {
-          messageIds.push(result.key.id)
-          
-          // Use phone number as sender name to avoid stop sequence conflicts
-          // The bot's configured name (e.g., "Ujang Lifestyle") is used in the LLM context
-          const waMessage: WhatsAppMessage = {
-            id: result.key.id,
-            chatId: channelId,
-            sender: this.getBotJid(),
-            senderName: this.getBotUserId() || 'Assistant',
-            content: chunk,
-            timestamp: new Date(),
-            isFromMe: true,
-          }
-          this.messageStore.add(waMessage)
+      if (result?.key?.id) {
+        messageIds.push(result.key.id)
+        
+        // Use phone number as sender name to avoid stop sequence conflicts
+        // The bot's configured name (e.g., "Ujang Lifestyle") is used in the LLM context via config.innerName
+        const botPhone = this.getBotUserId() || ''
+        const waMessage: WhatsAppMessage = {
+          id: result.key.id,
+          chatId: channelId,
+          sender: this.getBotJid(),
+          senderName: botPhone || 'Assistant',
+          senderPhone: botPhone,
+          content: chunk,
+          timestamp: new Date(),
+          isFromMe: true,
         }
+        this.messageStore.add(waMessage)
+      }
 
-        if (chunks.length > 1 && i < chunks.length - 1) {
-          await this.delay(300)
-        }
-      } catch (e) {
-        console.error('Failed to send message chunk:', e)
+      if (chunks.length > 1 && i < chunks.length - 1) {
+        await this.delay(300)
       }
     }
 
@@ -1203,39 +1675,38 @@ export class WhatsAppConnector {
     // Resolve mentions in caption
     const { text: resolvedCaption, mentions } = this.resolveMentionsForOutgoing(content, channelId)
 
-    try {
-      const quoted = replyToMessageId 
-        ? await this.getQuotedMessage(channelId, replyToMessageId)
-        : undefined
-      const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined
+    const quoted = replyToMessageId 
+      ? await this.getQuotedMessage(channelId, replyToMessageId)
+      : undefined
+    const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined
 
-      // Send as document with text content converted to Buffer
-      const result = await this.socket.sendMessage(channelId, {
+    // Send as document with text content converted to Buffer
+    const result = await retryWhatsApp(async () => {
+      return this.socket!.sendMessage(channelId, {
         document: Buffer.from(attachment.content, 'utf-8'),
         fileName: attachment.name,
         mimetype: 'text/plain',
         caption: resolvedCaption || undefined,
         mentions: mentions.length > 0 ? mentions : undefined,
       }, options)
+    })
 
-      if (result?.key?.id) {
-        const waMessage: WhatsAppMessage = {
-          id: result.key.id,
-          chatId: channelId,
-          sender: this.getBotJid(),
-          senderName: this.getBotUserId() || 'Assistant',
-          content: `[${attachment.name}] ${content}`,
-          timestamp: new Date(),
-          isFromMe: true,
-        }
-        this.messageStore.add(waMessage)
+    if (result?.key?.id) {
+      const botPhone = this.getBotUserId() || ''
+      const waMessage: WhatsAppMessage = {
+        id: result.key.id,
+        chatId: channelId,
+        sender: this.getBotJid(),
+        senderName: botPhone || 'Assistant',
+        senderPhone: botPhone,
+        content: `[${attachment.name}] ${content}`,
+        timestamp: new Date(),
+        isFromMe: true,
       }
-
-      return result?.key?.id ? [result.key.id] : []
-    } catch (e) {
-      console.error('Failed to send attachment:', e)
-      return []
+      this.messageStore.add(waMessage)
     }
+
+    return result?.key?.id ? [result.key.id] : []
   }
 
   /**
@@ -1256,41 +1727,37 @@ export class WhatsAppConnector {
     const isVideo = attachment.contentType.startsWith('video/')
     const isAudio = attachment.contentType.startsWith('audio/')
 
-    try {
-      const quoted = replyToMessageId 
-        ? await this.getQuotedMessage(channelId, replyToMessageId)
-        : undefined
-      const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined
+    const quoted = replyToMessageId 
+      ? await this.getQuotedMessage(channelId, replyToMessageId)
+      : undefined
+    const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined
 
-      let result
+    const result = await retryWhatsApp(async () => {
       if (isImage) {
-        result = await this.socket.sendMessage(channelId, {
+        return this.socket!.sendMessage(channelId, {
           image: attachment.data,
           caption: content || undefined,
         }, options)
       } else if (isVideo) {
-        result = await this.socket.sendMessage(channelId, {
+        return this.socket!.sendMessage(channelId, {
           video: attachment.data,
           caption: content || undefined,
         }, options)
       } else if (isAudio) {
-        result = await this.socket.sendMessage(channelId, {
+        return this.socket!.sendMessage(channelId, {
           audio: attachment.data,
         }, options)
       } else {
-        result = await this.socket.sendMessage(channelId, {
+        return this.socket!.sendMessage(channelId, {
           document: attachment.data,
           fileName: attachment.filename,
           mimetype: attachment.contentType,
           caption: content || undefined,
         }, options)
       }
+    })
 
-      return result?.key?.id ? [result.key.id] : []
-    } catch (e) {
-      console.error('Failed to send binary attachment:', e)
-      return []
-    }
+    return result?.key?.id ? [result.key.id] : []
   }
 
   async sendWebhook(channelId: string, content: string, username: string): Promise<void> {
@@ -1395,12 +1862,14 @@ export class WhatsAppConnector {
     // NOTE: WhatsApp only allows deleting own messages
     // Attempting to delete user's .m commands will fail silently
     try {
-      await this.socket.sendMessage(channelId, {
-        delete: {
-          remoteJid: channelId,
-          id: messageId,
-          fromMe: true
-        }
+      await retryWhatsApp(async () => {
+        return this.socket!.sendMessage(channelId, {
+          delete: {
+            remoteJid: channelId,
+            id: messageId,
+            fromMe: true
+          }
+        })
       })
       this.messageStore.deleteMessage(channelId, messageId)
     } catch (e) {
@@ -1412,14 +1881,16 @@ export class WhatsAppConnector {
     if (!this.socket) return
 
     try {
-      await this.socket.sendMessage(channelId, {
-        react: {
-          text: emoji,
-          key: {
-            remoteJid: channelId,
-            id: messageId,
+      await retryWhatsApp(async () => {
+        return this.socket!.sendMessage(channelId, {
+          react: {
+            text: emoji,
+            key: {
+              remoteJid: channelId,
+              id: messageId,
+            }
           }
-        }
+        })
       })
     } catch (e) {
       console.warn('Failed to add reaction:', e)
@@ -1439,7 +1910,9 @@ export class WhatsAppConnector {
   async getChannelName(channelId: string): Promise<string | undefined> {
     if (isGroupMessage(channelId) && this.socket) {
       try {
-        const metadata = await this.socket.groupMetadata(channelId)
+        const metadata = await retryWhatsApp(async () => {
+          return this.socket!.groupMetadata(channelId)
+        })
         return metadata.subject
       } catch {
         // Fall through

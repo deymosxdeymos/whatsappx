@@ -424,6 +424,21 @@ export class AgentLoop {
       }
     }
     
+    // Also handle unclosed <thinking> tags (e.g., when max_tokens cuts off the response)
+    // This prevents "<thinking>" from leaking into the output
+    const unclosedPattern = /<thinking>([\s\S]*)$/
+    const unclosedMatch = result.match(unclosedPattern)
+    if (unclosedMatch) {
+      const idx = result.lastIndexOf('<thinking>')
+      const before = result.slice(0, idx)
+      // Check if escaped
+      const isEscaped = before.endsWith('`') || before.match(/```[^\n]*\n[^`]*$/)
+      if (!isEscaped) {
+        content.push((unclosedMatch[1] || '').trim())
+        result = result.slice(0, idx)
+      }
+    }
+    
     return { stripped: result, content }
   }
 
@@ -745,6 +760,17 @@ export class AgentLoop {
       }
       
       // Set plugin context for this activation
+      // Include sticker methods if connector supports them (e.g., WhatsApp)
+      const stickerConnector = this.connector as {
+        getStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean }>
+        sendSticker?: (channelId: string, hash: string) => Promise<string[]>
+      }
+      
+      // Debug: Check if sticker methods are available
+      if (stickerConnector.getStickers) {
+        logger.debug({ hasGetStickers: true, hasSendSticker: !!stickerConnector.sendSticker }, 'Sticker methods available on connector')
+      }
+      
       this.toolSystem.setPluginContext({
         botId: this.botId,
         channelId,
@@ -757,6 +783,9 @@ export class AgentLoop {
         pinMessage: async (messageId: string) => {
           await this.connector.pinMessage(channelId, messageId)
         },
+        // Sticker support (WhatsApp only)
+        listStickers: stickerConnector.getStickers ? () => stickerConnector.getStickers!() : undefined,
+        sendSticker: stickerConnector.sendSticker ? (hash: string) => stickerConnector.sendSticker!(channelId, hash) : undefined,
       })
       endProfile('pluginSetup')
 
@@ -847,6 +876,12 @@ export class AgentLoop {
         })
         
         // Create base context for plugins
+        // Include sticker methods if connector supports them (e.g., WhatsApp)
+        const stickerConnector = this.connector as {
+          getStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean }>
+          sendSticker?: (channelId: string, hash: string) => Promise<string[]>
+        }
+        
         const basePluginContext = {
           botId: this.botId,
           channelId,
@@ -859,6 +894,9 @@ export class AgentLoop {
           pinMessage: async (messageId: string) => {
             await this.connector.pinMessage(channelId, messageId)
           },
+          // Sticker support (WhatsApp only)
+          listStickers: stickerConnector.getStickers ? () => stickerConnector.getStickers!() : undefined,
+          sendSticker: stickerConnector.sendSticker ? (hash: string) => stickerConnector.sendSticker!(channelId, hash) : undefined,
         }
         
         // Get injections from all plugins that support it
@@ -913,13 +951,22 @@ export class AgentLoop {
         botDiscordUsername: this.connector.getBotUsername(),  // Bot's actual Discord username for chat mode
         activations: activationsForContext,
         pluginInjections,
+        triggeringMessageId,  // Pass triggering message ID for multi-reply disambiguation
       }
 
       const contextResult = await this.contextBuilder.buildContext(buildParams)
 
       // Add tools if enabled
       if (config.tools_enabled) {
-        contextResult.request.tools = this.toolSystem.getAvailableTools()
+        const availableTools = this.toolSystem.getAvailableTools()
+        logger.debug({ 
+          toolsEnabled: true,
+          toolCount: availableTools.length,
+          toolNames: availableTools.map(t => t.name)
+        }, 'Adding tools to request')
+        contextResult.request.tools = availableTools
+      } else {
+        logger.debug({ toolsEnabled: false }, 'Tools disabled in config')
       }
       endProfile('contextBuild')
 
@@ -2128,9 +2175,10 @@ export class AgentLoop {
       }
     }
 
-    // Check if response starts with ANY "word:" pattern that isn't the bot's name
+    // Check if response starts with ANY "Name:" pattern that isn't the bot's name
     // This catches hallucinated participants that don't exist in the conversation
-    const startPatternMatch = trimmedStart.match(/^([^\s:]{1,50}):\s/)
+    // Allow spaces in names (e.g., "Raihan M Dhiya_121260112:")
+    const startPatternMatch = trimmedStart.match(/^([^:\n]{1,50}):\s/)
     if (startPatternMatch) {
       const potentialParticipant = startPatternMatch[1]
       // If it's not the bot's name, it's a hallucinated participant
@@ -2155,9 +2203,10 @@ export class AgentLoop {
       }
     }
 
-    // Check for ANY "\nword:" pattern mid-response (catches hallucinated participants)
-    // This is more aggressive - any newline followed by word: that isn't the bot
-    const midPatternRegex = /\n([^\s:\n]{1,50}):\s/g
+    // Check for ANY "\nName:" pattern mid-response (catches hallucinated participants)
+    // This is more aggressive - any newline followed by Name: that isn't the bot
+    // Allow spaces in names (e.g., "Raihan M Dhiya_121260112:")
+    const midPatternRegex = /\n([^:\n]{1,50}):\s/g
     let match
     while ((match = midPatternRegex.exec(trimmedStart)) !== null) {
       const potentialParticipant = match[1]

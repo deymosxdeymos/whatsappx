@@ -112,20 +112,30 @@ export class MessageStore {
           const converted = (messages as unknown[]).map(m => {
             const msg = m as Record<string, unknown>
             const rawMessage = msg.rawMessage ? this.restoreBuffers(msg.rawMessage) : undefined
+            // Handle backward compatibility: senderPhone may not exist in old cache
+            const sender = msg.sender as string || ''
+            const senderPhone = msg.senderPhone as string || this.extractPhoneFromJid(sender)
             return {
               ...msg,
               rawMessage,
+              senderPhone,
               timestamp: new Date(msg.timestamp as string)
             } as WhatsAppMessage
           })
           this.messages.set(chatId, converted)
         }
-        console.log(`📦 Loaded ${this.messages.size} chat histories from cache`)
+        console.log(`Loaded ${this.messages.size} chat histories from cache`)
       } catch (e) {
         console.warn('Failed to load message cache:', e)
         // Continue with empty cache
       }
     }
+  }
+
+  private extractPhoneFromJid(jid: string): string {
+    // Extract phone number from JID like "1234567890@s.whatsapp.net" or "1234567890:1@s.whatsapp.net"
+    const match = jid.match(/^(\d+)/)
+    return match ? match[1] : ''
   }
 
   private persistToDisk(): void {

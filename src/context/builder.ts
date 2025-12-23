@@ -44,6 +44,7 @@ export interface BuildContextParams {
   botDiscordUsername?: string  // Bot's actual Discord username for chat mode message matching
   activations?: Activation[]  // For preserve_thinking_context
   pluginInjections?: ContextInjection[]  // Plugin context injections
+  triggeringMessageId?: string  // The message that triggered this activation (for multi-reply disambiguation)
 }
 
 export interface ContextBuildResultWithTrace extends ContextBuildResult {
@@ -56,7 +57,7 @@ export class ContextBuilder {
    * Build LLM request from Discord context
    */
   async buildContext(params: BuildContextParams): Promise<ContextBuildResultWithTrace> {
-    const { discordContext, toolCacheWithResults, lastCacheMarker, messagesSinceRoll, config, botDiscordUsername, activations, pluginInjections } = params
+    const { discordContext, toolCacheWithResults, lastCacheMarker, messagesSinceRoll, config, botDiscordUsername, activations, pluginInjections, triggeringMessageId } = params
     const originalMessageCount = discordContext.messages.length
 
     let messages = discordContext.messages
@@ -87,7 +88,8 @@ export class ContextBuilder {
       messages,
       discordContext.images,
       discordContext.documents,
-      config
+      config,
+      triggeringMessageId
     )
 
     // 5. Interleave historical tool use from cache (limited to last 5 calls with results)
@@ -613,7 +615,8 @@ export class ContextBuilder {
     messages: DiscordMessage[],
     images: CachedImage[],
     documents: CachedDocument[],
-    config: BotConfig
+    config: BotConfig,
+    triggeringMessageId?: string
   ): Promise<ParticipantMessage[]> {
     const participantMessages: ParticipantMessage[] = []
 
@@ -791,6 +794,19 @@ export class ContextBuilder {
             }, 'Skipped text document (too large)')
           }
         }
+      }
+
+      // Mark the triggering message to help LLM focus on it when there are multiple recent messages
+      // This helps disambiguate when multiple users reply to the bot in quick succession
+      const isTriggeringMessage = triggeringMessageId && msg.id === triggeringMessageId
+      if (isTriggeringMessage && content.length > 0 && content[0]?.type === 'text') {
+        // Append marker to the first text block (after reply prefix if present)
+        const textBlock = content[0] as { type: 'text'; text: string }
+        textBlock.text = `${textBlock.text} [RESPOND TO THIS MESSAGE]`
+        logger.debug({ 
+          messageId: msg.id, 
+          participant: msg.author.displayName 
+        }, 'Marked triggering message for LLM disambiguation')
       }
 
       participantMessages.push({

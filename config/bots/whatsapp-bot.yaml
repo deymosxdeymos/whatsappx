@@ -5,9 +5,9 @@ name: "Claude"
 innerName: "Claude"
 
 # Model settings - using copilot-api proxy for proper Anthropic prefill support
-continuation_model: "claude-opus-4.5"
+continuation_model: "claude-haiku-4.5"
 mode: "prefill"
-prefill_thinking: true
+prefill_thinking: false
 debug_thinking: false
 preserve_thinking_context: false
 temperature: 0.8
@@ -18,10 +18,10 @@ top_p: 1.0
 chat_persona_prompt: false
 chat_persona_prefill: false
 
-# Context settings (keep smaller for WhatsApp)
-recency_window_messages: 50
-recency_window_characters: 20000
-rolling_threshold: 20
+# Context settings (larger for better vibe matching)
+recency_window_messages: 400
+recency_window_characters: 100000
+rolling_threshold: 50
 recent_participant_count: 5
 
 # Image/attachment handling
@@ -31,10 +31,12 @@ include_text_attachments: true
 max_text_attachment_kb: 50
 
 # Tools
-tools_enabled: false
+tools_enabled: true
 tool_output_visible: false
 max_tool_depth: 5
 inline_tool_execution: true
+tool_plugins:
+  - sticker
 
 # Triggers
 reply_on_random: 0
