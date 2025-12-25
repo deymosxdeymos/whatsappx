@@ -762,8 +762,10 @@ export class AgentLoop {
       // Set plugin context for this activation
       // Include sticker methods if connector supports them (e.g., WhatsApp)
       const stickerConnector = this.connector as {
-        getStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean }>
+        getStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean; description?: string; filepath?: string }>
         sendSticker?: (channelId: string, hash: string) => Promise<string[]>
+        setStickerDescription?: (hash: string, description: string) => boolean
+        getStickersNeedingDescription?: () => Array<{ hash: string; filepath: string }>
       }
       
       // Debug: Check if sticker methods are available
@@ -786,6 +788,8 @@ export class AgentLoop {
         // Sticker support (WhatsApp only)
         listStickers: stickerConnector.getStickers ? () => stickerConnector.getStickers!() : undefined,
         sendSticker: stickerConnector.sendSticker ? (hash: string) => stickerConnector.sendSticker!(channelId, hash) : undefined,
+        setStickerDescription: stickerConnector.setStickerDescription ? (hash: string, desc: string) => stickerConnector.setStickerDescription!(hash, desc) : undefined,
+        getStickersNeedingDescription: stickerConnector.getStickersNeedingDescription ? () => stickerConnector.getStickersNeedingDescription!() : undefined,
       })
       endProfile('pluginSetup')
 
@@ -878,8 +882,10 @@ export class AgentLoop {
         // Create base context for plugins
         // Include sticker methods if connector supports them (e.g., WhatsApp)
         const stickerConnector = this.connector as {
-          getStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean }>
+          getStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean; description?: string; filepath?: string }>
           sendSticker?: (channelId: string, hash: string) => Promise<string[]>
+          setStickerDescription?: (hash: string, description: string) => boolean
+          getStickersNeedingDescription?: () => Array<{ hash: string; filepath: string }>
         }
         
         const basePluginContext = {
@@ -897,6 +903,8 @@ export class AgentLoop {
           // Sticker support (WhatsApp only)
           listStickers: stickerConnector.getStickers ? () => stickerConnector.getStickers!() : undefined,
           sendSticker: stickerConnector.sendSticker ? (hash: string) => stickerConnector.sendSticker!(channelId, hash) : undefined,
+          setStickerDescription: stickerConnector.setStickerDescription ? (hash: string, desc: string) => stickerConnector.setStickerDescription!(hash, desc) : undefined,
+          getStickersNeedingDescription: stickerConnector.getStickersNeedingDescription ? () => stickerConnector.getStickersNeedingDescription!() : undefined,
         }
         
         // Get injections from all plugins that support it
@@ -1454,8 +1462,12 @@ export class AgentLoop {
       let visibleBeforeText = this.stripThinkingBlocks(strippedToolXml).stripped.trim()
       let sentMsgIdsThisRound: string[] = []
       
-      // Check for hallucinated participant at start of message (before sending anything)
-      if (visibleBeforeText && discordMessages && toolDepth === 0) {
+      // Track if we need to truncate beforeText for accumulation (to prevent hallucination propagation)
+      let truncatedBeforeText: string | null = null
+      
+      // Check for hallucinated participant at ALL depths (not just depth 0)
+      // Hallucination can occur after tool results too
+      if (visibleBeforeText && discordMessages) {
         const truncResult = this.truncateAtParticipant(
           visibleBeforeText, 
           discordMessages, 
@@ -1465,7 +1477,7 @@ export class AgentLoop {
         if (truncResult.truncatedAt?.startsWith('start_hallucination:')) {
           // Response started with another participant - complete hallucination
           // Abort and return empty response
-          logger.warn({ truncatedAt: truncResult.truncatedAt }, 'Aborting inline execution - response started with hallucinated participant')
+          logger.warn({ truncatedAt: truncResult.truncatedAt, toolDepth }, 'Aborting inline execution - response started with hallucinated participant')
           return this.finalizeInlineExecution({
             accumulatedOutput: '',  // Discard everything
             pendingToolPersistence,
@@ -1484,8 +1496,24 @@ export class AgentLoop {
         }
         // Apply any mid-text truncation
         if (truncResult.truncatedAt) {
-          logger.info({ truncatedAt: truncResult.truncatedAt }, 'Truncated pre-tool text at participant')
+          logger.info({ truncatedAt: truncResult.truncatedAt, toolDepth }, 'Truncated pre-tool text at participant')
           visibleBeforeText = truncResult.text.trim()
+          
+          // Also truncate beforeText at the same position for accumulation
+          // This prevents hallucinated content from being prefilled to the next LLM call
+          // The stripping operations may have changed positions, so use a heuristic:
+          // Find the hallucination pattern in the original beforeText and truncate there
+          const truncatedParticipant = truncResult.truncatedAt.replace('hallucinated_participant:', '').replace('participant:', '')
+          const hallucinationPattern = `\n${truncatedParticipant}:`
+          const hallucinationIndex = toolParse.beforeText.indexOf(hallucinationPattern)
+          if (hallucinationIndex !== -1) {
+            truncatedBeforeText = toolParse.beforeText.slice(0, hallucinationIndex)
+            logger.debug({ 
+              originalLength: toolParse.beforeText.length, 
+              truncatedLength: truncatedBeforeText.length,
+              participant: truncatedParticipant
+            }, 'Truncated beforeText for accumulation to prevent hallucination propagation')
+          }
         }
       }
       
@@ -1557,8 +1585,10 @@ export class AgentLoop {
       }
       
       // Inject results after the function_calls block
+      // Use truncatedBeforeText if we detected hallucination, to prevent it from propagating
       const resultsText = resultsTexts.join('\n\n---\n\n')
-      const newAccumulated = toolParse.beforeText + toolParse.fullMatch + 
+      const effectiveBeforeText = truncatedBeforeText ?? toolParse.beforeText
+      const newAccumulated = effectiveBeforeText + toolParse.fullMatch + 
         this.toolSystem.formatToolResultForInjection('', resultsText)
       
       // CONTEXT TRACKING: Associate sent messages with their context chunks

@@ -50,6 +50,7 @@ interface StickerIndexEntry {
   timestamp: string
   isAnimated: boolean
   context?: string
+  description?: string  // AI-generated description of the sticker
 }
 
 export interface FetchContextParams {
@@ -1255,6 +1256,7 @@ export class WhatsAppConnector {
         timestamp: new Date(entry.timestamp),
         isAnimated: entry.isAnimated,
         context: entry.context,
+        description: entry.description,
       })
     }
     // Sort by timestamp, newest first
@@ -1277,7 +1279,28 @@ export class WhatsAppConnector {
       timestamp: new Date(entry.timestamp),
       isAnimated: entry.isAnimated,
       context: entry.context,
+      description: entry.description,
     }
+  }
+
+  /**
+   * Update a sticker's description
+   */
+  setStickerDescription(hash: string, description: string): boolean {
+    const entry = this.stickerIndex.get(hash)
+    if (!entry) return false
+    
+    entry.description = description
+    this.stickerIndexDirty = true
+    this.saveStickerIndex()
+    return true
+  }
+
+  /**
+   * Get stickers that need descriptions
+   */
+  getStickersNeedingDescription(): CachedSticker[] {
+    return this.getStickers().filter(s => !s.description)
   }
 
   /**

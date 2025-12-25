@@ -69,8 +69,10 @@ export interface PluginContext {
   sendMessage: (content: string) => Promise<string[]>  // Send a message, returns message IDs
   pinMessage: (messageId: string) => Promise<void>  // Pin a message
   // Sticker support (WhatsApp only - undefined on other platforms)
-  listStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean }>
+  listStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean; description?: string; filepath?: string }>
   sendSticker?: (hash: string) => Promise<string[]>
+  setStickerDescription?: (hash: string, description: string) => boolean
+  getStickersNeedingDescription?: () => Array<{ hash: string; filepath: string }>
 }
 
 /**

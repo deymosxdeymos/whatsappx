@@ -336,7 +336,23 @@ export class ToolSystem {
     
     const fullMatch = blockMatch[0]
     const blockContent = blockMatch[2]!  // Group 2 is the content between tags
-    const beforeText = completion.slice(0, completion.indexOf(fullMatch))
+    
+    // Find the first function_calls block - if there are multiple, the model is hallucinating
+    // We should truncate beforeText at the first block to avoid including hallucinated content
+    const firstBlockMatch = completion.match(/<(antml:)?function_calls>/)
+    const firstBlockIndex = firstBlockMatch?.index ?? blockMatch.index
+    
+    // Log if we're discarding hallucinated tool content
+    if (firstBlockIndex < blockMatch.index) {
+      const discardedLength = blockMatch.index - firstBlockIndex
+      logger.warn({ 
+        firstBlockIndex, 
+        lastBlockIndex: blockMatch.index,
+        discardedChars: discardedLength
+      }, 'Discarding hallucinated tool calls and results between first and last function_calls blocks')
+    }
+    
+    const beforeText = completion.slice(0, firstBlockIndex)
     const afterText = completion.slice(completion.indexOf(fullMatch) + fullMatch.length)
     
     // Parse individual invoke blocks
