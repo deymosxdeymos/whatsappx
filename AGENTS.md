@@ -12,7 +12,14 @@
 ## WhatsApp
 
 - Code lives in `packages/whatsapp-bot/`
-- Run with `npm run dev:whatsapp` from root
+- Run with `bun run dev:whatsapp` from root
 - Connector interface mirrors Discord for AgentLoop compatibility
 - Config: `config/whatsapp.yaml`, per-chat: `config/chats/<hash>.yaml`
 - DO NOT modify Discord code in `src/`
+
+## Logging
+
+- Use wide events (canonical log lines) over scattered logs
+- See `docs/wide-events.md` for the pattern
+- One comprehensive event per activation with all context
+- Prefer high-cardinality fields (user IDs, message IDs) over low-cardinality

@@ -207,23 +207,16 @@ export class LLMMiddleware {
         continue
       }
       
-      // Check if this message has the cache marker - switch to uncached mode AFTER this
+      // Check if this message has the cache marker - mark the split point for cache_control
       if (hasCacheMarker && !passedCacheMarker) {
-        // Flush everything before this message WITH cache_control (if caching enabled)
-        if (currentConversation.length > 0) {
-          const content = currentConversation.map(e => e.text).join(joiner)
-          const contentBlock: Record<string, unknown> = { type: 'text', text: content }
-          if (promptCachingEnabled) {
-            contentBlock.cache_control = { type: 'ephemeral' }
-          }
-          messages.push({
-            role: 'assistant',
-            content: [contentBlock],
-          })
-          currentConversation = []
-        }
+        // Mark current position as cache boundary (content before this gets cache_control)
+        // Don't flush yet - we'll handle cache_control when building final message
         passedCacheMarker = true
-        logger.debug({ messageIndex: i, totalMessages: request.messages.length }, 'Cache marker found - switching to uncached mode')
+        // Store the index where cached content ends
+        if (currentConversation.length > 0) {
+          (currentConversation[currentConversation.length - 1] as { text: string; cacheBreakAfter?: boolean }).cacheBreakAfter = true
+        }
+        logger.debug({ messageIndex: i, totalMessages: request.messages.length }, 'Cache marker found - will apply cache_control to preceding content')
       }
       
       // Check bot continuation logic
@@ -252,21 +245,50 @@ export class LLMMiddleware {
     }
     
     // Flush any remaining conversation, insert tools near end
-    // Note: By this point, we've already passed the cache marker (if any),
-    // so all remaining content is uncached
+    // Handle cache_control by building content blocks appropriately
     if (currentConversation.length > 0) {
+      // Find cache break point if any
+      const cacheBreakIdx = currentConversation.findIndex(e => (e as { cacheBreakAfter?: boolean }).cacheBreakAfter)
+      
+      // Build content blocks with cache_control on cached portion
+      const buildContentBlocks = (entries: Array<{ text: string }>, applyCacheControl: boolean): string | Array<Record<string, unknown>> => {
+        const text = entries.map(e => e.text).join(joiner)
+        if (applyCacheControl && promptCachingEnabled) {
+          return [{ type: 'text', text, cache_control: { type: 'ephemeral' } }]
+        }
+        return text
+      }
+      
       if (request.tools && request.tools.length > 0 && currentConversation.length > 10) {
         // Insert tools ~10 messages from the end
         const splitPoint = currentConversation.length - 10
         const beforeTools = currentConversation.slice(0, splitPoint)
         const afterTools = currentConversation.slice(splitPoint)
         
-        // Add content before tools (no cache_control - we're past the marker)
+        // Add content before tools
         if (beforeTools.length > 0) {
-          messages.push({
-            role: 'assistant',
-            content: beforeTools.map(e => e.text).join(joiner),
-          })
+          // Check if cache break is in beforeTools
+          const beforeCacheBreak = cacheBreakIdx >= 0 && cacheBreakIdx < splitPoint
+          if (beforeCacheBreak) {
+            // Split into cached and uncached portions
+            const cachedPart = beforeTools.slice(0, cacheBreakIdx + 1)
+            const uncachedPart = beforeTools.slice(cacheBreakIdx + 1)
+            const contentBlocks: Array<Record<string, unknown>> = []
+            if (cachedPart.length > 0) {
+              const block: Record<string, unknown> = { type: 'text', text: cachedPart.map(e => e.text).join(joiner) }
+              if (promptCachingEnabled) block.cache_control = { type: 'ephemeral' }
+              contentBlocks.push(block)
+            }
+            if (uncachedPart.length > 0) {
+              contentBlocks.push({ type: 'text', text: uncachedPart.map(e => e.text).join(joiner) })
+            }
+            messages.push({ role: 'assistant', content: contentBlocks })
+          } else {
+            messages.push({
+              role: 'assistant',
+              content: beforeTools.map(e => e.text).join(joiner),
+            })
+          }
         }
         
         // Add tools
@@ -275,7 +297,7 @@ export class LLMMiddleware {
           content: this.formatToolsForPrefill(request.tools),
         })
         
-        // Add content after tools
+        // Add content after tools (never cached - it's recent)
         if (afterTools.length > 0) {
           messages.push({
             role: 'assistant',
@@ -283,11 +305,28 @@ export class LLMMiddleware {
           })
         }
       } else {
-        // Short conversation - just add everything (no cache_control - we're past marker or none exists)
-        messages.push({
-          role: 'assistant',
-          content: currentConversation.map(e => e.text).join(joiner),
-        })
+        // No tools or short conversation - build single assistant message
+        if (cacheBreakIdx >= 0) {
+          // Split into cached and uncached content blocks
+          const cachedPart = currentConversation.slice(0, cacheBreakIdx + 1)
+          const uncachedPart = currentConversation.slice(cacheBreakIdx + 1)
+          const contentBlocks: Array<Record<string, unknown>> = []
+          if (cachedPart.length > 0) {
+            const block: Record<string, unknown> = { type: 'text', text: cachedPart.map(e => e.text).join(joiner) }
+            if (promptCachingEnabled) block.cache_control = { type: 'ephemeral' }
+            contentBlocks.push(block)
+          }
+          if (uncachedPart.length > 0) {
+            contentBlocks.push({ type: 'text', text: uncachedPart.map(e => e.text).join(joiner) })
+          }
+          messages.push({ role: 'assistant', content: contentBlocks })
+        } else {
+          // No cache break - simple string content
+          messages.push({
+            role: 'assistant',
+            content: currentConversation.map(e => e.text).join(joiner),
+          })
+        }
       }
     }
 

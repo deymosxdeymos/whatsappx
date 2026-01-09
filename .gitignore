@@ -52,3 +52,6 @@ config/bots/Archimedes.yaml
 tools/strangesonnet45/config/bots/strangesonnet45.yaml
 config/bots/strangesonnet45.yaml
 tools/strangesonnet45/*
+
+# WhatsApp chat traces (contains chat IDs)
+tools/whatsapp-bot/*

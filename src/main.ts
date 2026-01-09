@@ -205,7 +205,7 @@ async function main() {
 
     // Handle shutdown
     const shutdown = async (signal: string) => {
-      logger.info({ signal }, 'Shutting down')
+      logger.debug({ signal }, 'Shutting down')
 
       agentLoop.stop()
       if (apiServer) {

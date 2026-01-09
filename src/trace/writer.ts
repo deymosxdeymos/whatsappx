@@ -3,11 +3,15 @@
  * 
  * Persists traces to disk with proper organization and indexing.
  * Stores full request/response bodies separately from trace summaries.
+ * 
+ * Also emits wide events (canonical log lines) for observability.
+ * See: https://loggingsucks.com/
  */
 
 import { writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync, appendFileSync } from 'fs'
 import { join } from 'path'
 import { ActivationTrace, TraceIndex } from './types.js'
+import { WideEvent } from './wide-event.js'
 import { logger } from '../utils/logger.js'
 
 // ============================================================================
@@ -92,9 +96,169 @@ export class TraceWriter {
     // Append to index
     this.appendToIndex(trace, filename, channelName)
     
+    // Emit wide event (canonical log line for observability)
+    this.emitWideEvent(trace, channelName)
+    
     logger.debug({ traceId: trace.traceId, filepath }, 'Wrote trace to disk')
     
     return filepath
+  }
+  
+  /**
+   * Emit a wide event (canonical log line) from the trace.
+   * This is ONE comprehensive log entry per activation with all context.
+   * 
+   * Benefits:
+   * - Single event to query for debugging
+   * - High cardinality fields (user IDs, message IDs, etc.)
+   * - All timing/token data aggregated
+   * - Can power both debugging AND dashboards
+   */
+  private emitWideEvent(trace: ActivationTrace, channelName?: string): void {
+    // Aggregate LLM stats
+    const llmStats = trace.llmCalls.reduce((acc, call) => ({
+      calls_count: acc.calls_count + 1,
+      total_input_tokens: acc.total_input_tokens + call.tokenUsage.inputTokens,
+      total_output_tokens: acc.total_output_tokens + call.tokenUsage.outputTokens,
+      cache_creation_tokens: acc.cache_creation_tokens + (call.tokenUsage.cacheCreationTokens || 0),
+      cache_read_tokens: acc.cache_read_tokens + (call.tokenUsage.cacheReadTokens || 0),
+      total_duration_ms: acc.total_duration_ms + call.durationMs,
+    }), {
+      calls_count: 0,
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      cache_creation_tokens: 0,
+      cache_read_tokens: 0,
+      total_duration_ms: 0,
+    })
+    
+    // Aggregate tool stats
+    const toolNames = [...new Set(trace.toolExecutions.map(t => t.toolName))]
+    const toolStats = {
+      executions_count: trace.toolExecutions.length,
+      tool_names: toolNames,
+      total_duration_ms: trace.toolExecutions.reduce((sum, t) => sum + t.durationMs, 0),
+      errors_count: trace.toolExecutions.filter(t => t.error).length,
+      max_depth_reached: trace.outcome?.hitMaxToolDepth || false,
+    }
+    
+    // Get first LLM call for request info
+    const firstCall = trace.llmCalls[0]
+    const triggerEvent = trace.activation.triggerEvents[0]
+    
+    const wideEvent: WideEvent = {
+      // Identity
+      trace_id: trace.traceId,
+      timestamp: trace.timestamp.toISOString(),
+      service: 'chapterx',
+      version: process.env.npm_package_version || '0.1.0',
+      
+      // Discord Context
+      channel_id: trace.channelId,
+      channel_name: channelName,
+      guild_id: trace.guildId,
+      bot_id: trace.botId,
+      bot_user_id: trace.botUserId,
+      
+      // Activation
+      activation: {
+        reason: trace.activation.reason,
+        trigger_message_id: triggerEvent?.messageId,
+        trigger_author_id: triggerEvent?.authorId,
+        trigger_author_name: triggerEvent?.authorName,
+        trigger_content_preview: triggerEvent?.contentPreview,
+      },
+      
+      // Request
+      request: {
+        model: firstCall?.model || 'unknown',
+        vendor: this.extractVendor(firstCall?.request.apiBaseUrl),
+        messages_count: firstCall?.request.messageCount || 0,
+        system_prompt_length: firstCall?.request.systemPromptLength || 0,
+        has_tools: firstCall?.request.hasTools || false,
+        tool_count: firstCall?.request.toolCount || 0,
+        images_count: trace.contextBuild?.imagesIncluded || 0,
+        mode: (trace.config?.mode as 'prefill' | 'chat') || 'chat',
+        temperature: firstCall?.request.temperature,
+        max_tokens: firstCall?.request.maxTokens,
+      },
+      
+      // Context Building
+      context: {
+        messages_fetched: trace.contextBuild?.messagesConsidered || 0,
+        messages_included: trace.contextBuild?.messagesIncluded || 0,
+        did_truncate: trace.contextBuild?.didTruncate || false,
+        truncate_reason: trace.contextBuild?.truncateReason,
+        cache_hit: (llmStats.cache_read_tokens > 0),
+        cache_marker: trace.contextBuild?.cacheMarker,
+        token_estimate_total: trace.contextBuild?.tokenEstimates?.total || 0,
+        tool_cache_entries: trace.contextBuild?.toolCacheEntries || 0,
+      },
+      
+      // Response
+      response: {
+        status: this.determineStatus(trace),
+        stop_reason: firstCall?.response.stopReason,
+        text_length: trace.outcome?.responseLength || 0,
+        messages_sent: trace.outcome?.messagesSent || 0,
+        sent_message_ids: trace.outcome?.sentMessageIds || [],
+      },
+      
+      // LLM Stats
+      llm: llmStats,
+      
+      // Tools
+      tools: toolStats,
+      
+      // Timing
+      timing: {
+        total_duration_ms: trace.durationMs || 0,
+        context_build_ms: undefined, // Could extract from logs if needed
+        llm_total_ms: llmStats.total_duration_ms,
+        tools_total_ms: toolStats.total_duration_ms,
+        discord_send_ms: undefined,
+      },
+      
+      // Error
+      error: trace.outcome?.error ? {
+        type: trace.outcome.error.phase,
+        message: trace.outcome.error.message,
+        phase: trace.outcome.error.phase,
+        retriable: false,
+      } : undefined,
+      
+      // Config snapshot
+      config: {
+        recency_window: (trace.config?.recency_window_messages as number) || 200,
+        rolling_threshold: (trace.config?.rolling_threshold as number) || 50,
+        max_tool_depth: (trace.config?.max_tool_depth as number) || 5,
+        inline_tool_execution: (trace.config?.inline_tool_execution as boolean) || false,
+        prompt_caching: (trace.config?.prompt_caching as boolean) !== false,
+      },
+    }
+    
+    // Emit as structured log - this is the ONE canonical log line per activation
+    logger.info(wideEvent, 'activation')
+  }
+  
+  private determineStatus(trace: ActivationTrace): 'success' | 'error' | 'refusal' | 'timeout' {
+    if (trace.outcome?.error) return 'error'
+    if (!trace.outcome?.success) return 'error'
+    
+    // Check for refusal
+    const lastCall = trace.llmCalls[trace.llmCalls.length - 1]
+    if (lastCall?.response.stopReason === 'refusal') return 'refusal'
+    
+    return 'success'
+  }
+  
+  private extractVendor(apiBaseUrl?: string): string {
+    if (!apiBaseUrl) return 'unknown'
+    if (apiBaseUrl.includes('anthropic')) return 'anthropic'
+    if (apiBaseUrl.includes('openai')) return 'openai'
+    if (apiBaseUrl.includes('openrouter')) return 'openrouter'
+    if (apiBaseUrl.includes('localhost')) return 'local'
+    return 'other'
   }
   
   /**

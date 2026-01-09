@@ -8,11 +8,11 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "tsx src/main.ts",
-    "dev:whatsapp": "npm run dev -w @chapterx/whatsapp-bot",
-    "build": "tsc && npm run build -w @chapterx/whatsapp-bot",
-    "start": "node dist/main.js",
-    "start:whatsapp": "npm run start -w @chapterx/whatsapp-bot",
+    "dev": "bun run src/main.ts",
+    "dev:whatsapp": "bun run --cwd packages/whatsapp-bot dev",
+    "build": "tsc && bun run --cwd packages/whatsapp-bot build",
+    "start": "bun run dist/main.js",
+    "start:whatsapp": "bun run --cwd packages/whatsapp-bot start",
     "lint": "eslint src/**/*.ts",
     "format": "prettier --write src/**/*.ts",
     "test": "vitest",

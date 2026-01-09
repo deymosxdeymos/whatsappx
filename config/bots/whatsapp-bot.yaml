@@ -5,7 +5,7 @@ name: "Claude"
 innerName: "Claude"
 
 # Model settings - using copilot-api proxy for proper Anthropic prefill support
-continuation_model: "claude-haiku-4.5"
+continuation_model: "claude-opus-4.5"
 mode: "prefill"
 prefill_thinking: false
 debug_thinking: false
@@ -35,8 +35,7 @@ tools_enabled: true
 tool_output_visible: false
 max_tool_depth: 5
 inline_tool_execution: true
-tool_plugins:
-  - sticker
+tool_plugins: []
 
 # Triggers
 reply_on_random: 0

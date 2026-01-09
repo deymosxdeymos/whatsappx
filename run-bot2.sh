@@ -8,5 +8,5 @@ export DISCORD_TOKEN_FILE="./discord_token_2"
 export CACHE_PATH="./cache2"
 
 # Run the bot
-npm run dev
+bun run dev
 

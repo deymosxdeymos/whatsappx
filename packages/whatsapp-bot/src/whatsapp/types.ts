@@ -12,20 +12,6 @@ export interface CachedImage {
   tokenEstimate?: number
 }
 
-export interface CachedSticker {
-  hash: string
-  filepath: string
-  sender: string
-  senderName: string
-  chatId: string
-  timestamp: Date
-  isAnimated: boolean
-  // Context: surrounding messages to help understand when/why the sticker was used
-  context?: string
-  // AI-generated description of what the sticker looks like
-  description?: string
-}
-
 export interface CachedDocument {
   messageId: string
   url: string

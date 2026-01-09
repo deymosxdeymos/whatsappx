@@ -760,19 +760,6 @@ export class AgentLoop {
       }
       
       // Set plugin context for this activation
-      // Include sticker methods if connector supports them (e.g., WhatsApp)
-      const stickerConnector = this.connector as {
-        getStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean; description?: string; filepath?: string }>
-        sendSticker?: (channelId: string, hash: string) => Promise<string[]>
-        setStickerDescription?: (hash: string, description: string) => boolean
-        getStickersNeedingDescription?: () => Array<{ hash: string; filepath: string }>
-      }
-      
-      // Debug: Check if sticker methods are available
-      if (stickerConnector.getStickers) {
-        logger.debug({ hasGetStickers: true, hasSendSticker: !!stickerConnector.sendSticker }, 'Sticker methods available on connector')
-      }
-      
       this.toolSystem.setPluginContext({
         botId: this.botId,
         channelId,
@@ -785,11 +772,6 @@ export class AgentLoop {
         pinMessage: async (messageId: string) => {
           await this.connector.pinMessage(channelId, messageId)
         },
-        // Sticker support (WhatsApp only)
-        listStickers: stickerConnector.getStickers ? () => stickerConnector.getStickers!() : undefined,
-        sendSticker: stickerConnector.sendSticker ? (hash: string) => stickerConnector.sendSticker!(channelId, hash) : undefined,
-        setStickerDescription: stickerConnector.setStickerDescription ? (hash: string, desc: string) => stickerConnector.setStickerDescription!(hash, desc) : undefined,
-        getStickersNeedingDescription: stickerConnector.getStickersNeedingDescription ? () => stickerConnector.getStickersNeedingDescription!() : undefined,
       })
       endProfile('pluginSetup')
 
@@ -880,14 +862,6 @@ export class AgentLoop {
         })
         
         // Create base context for plugins
-        // Include sticker methods if connector supports them (e.g., WhatsApp)
-        const stickerConnector = this.connector as {
-          getStickers?: () => Array<{ hash: string; senderName: string; context?: string; isAnimated: boolean; description?: string; filepath?: string }>
-          sendSticker?: (channelId: string, hash: string) => Promise<string[]>
-          setStickerDescription?: (hash: string, description: string) => boolean
-          getStickersNeedingDescription?: () => Array<{ hash: string; filepath: string }>
-        }
-        
         const basePluginContext = {
           botId: this.botId,
           channelId,
@@ -900,11 +874,6 @@ export class AgentLoop {
           pinMessage: async (messageId: string) => {
             await this.connector.pinMessage(channelId, messageId)
           },
-          // Sticker support (WhatsApp only)
-          listStickers: stickerConnector.getStickers ? () => stickerConnector.getStickers!() : undefined,
-          sendSticker: stickerConnector.sendSticker ? (hash: string) => stickerConnector.sendSticker!(channelId, hash) : undefined,
-          setStickerDescription: stickerConnector.setStickerDescription ? (hash: string, desc: string) => stickerConnector.setStickerDescription!(hash, desc) : undefined,
-          getStickersNeedingDescription: stickerConnector.getStickersNeedingDescription ? () => stickerConnector.getStickersNeedingDescription!() : undefined,
         }
         
         // Get injections from all plugins that support it

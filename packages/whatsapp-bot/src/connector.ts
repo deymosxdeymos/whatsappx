@@ -20,7 +20,6 @@ import {
   WhatsAppContext,
   CachedImage,
   CachedDocument,
-  CachedSticker,
   WhatsAppAttachment,
 } from './whatsapp/types.js'
 import { createAuthenticatedSocket } from './whatsapp/auth.js'
@@ -39,18 +38,6 @@ interface MediaCacheEntry {
   width?: number
   height?: number
   tokenEstimate?: number
-}
-
-interface StickerIndexEntry {
-  hash: string
-  filepath: string
-  sender: string
-  senderName: string
-  chatId: string
-  timestamp: string
-  isAnimated: boolean
-  context?: string
-  description?: string  // AI-generated description of the sticker
 }
 
 export interface FetchContextParams {
@@ -81,17 +68,16 @@ export class WhatsAppConnector {
   private mediaIndexPath: string
   private documentIndexPath: string
   
-  // Sticker cache
-  private stickerIndex = new Map<string, StickerIndexEntry>()
-  private stickerIndexDirty = false
-  private stickerCacheDir: string
-  private stickerIndexPath: string
-  
   // Name cache: phone/JID → display name (from pushName or group metadata)
   private nameCache = new Map<string, string>()
   private nameCachePath: string
   private nameCacheDirty = false
   private fetchedGroupNames = new Set<string>()  // Track groups we've already fetched metadata for
+  
+  // Startup timestamp - messages older than this are only cached, not queued for activation
+  // This prevents processing thousands of old messages when the bot reconnects after being offline
+  private startupTimestamp: number
+  private static readonly STARTUP_GRACE_PERIOD_MS = 60_000  // 1 minute grace period
 
   constructor(
     private queue: EventQueue,
@@ -99,6 +85,7 @@ export class WhatsAppConnector {
   ) {
     this.configPath = configPath
     this.config = this.loadConfig()
+    this.startupTimestamp = Date.now()
     this.messageStore = new MessageStore(
       this.config.messageCache.maxMessagesPerChat,
       this.config.messageCache.persistPath
@@ -107,12 +94,9 @@ export class WhatsAppConnector {
     this.mediaIndexPath = join(this.config.messageCache.persistPath, 'media-index.json')
     this.documentIndexPath = join(this.config.messageCache.persistPath, 'document-index.json')
     this.nameCachePath = join(this.config.messageCache.persistPath, 'name-cache.json')
-    this.stickerCacheDir = join(this.config.messageCache.persistPath, 'stickers')
-    this.stickerIndexPath = join(this.config.messageCache.persistPath, 'sticker-index.json')
     this.loadMediaIndex()
     this.loadDocumentIndex()
     this.loadNameCache()
-    this.loadStickerIndex()
   }
 
   private loadConfig(): WhatsAppConfig {
@@ -243,10 +227,6 @@ export class WhatsAppConnector {
     if (this.nameCacheDirty) {
       this.saveNameCache()
       this.nameCacheDirty = false
-    }
-    if (this.stickerIndexDirty) {
-      this.saveStickerIndex()
-      this.stickerIndexDirty = false
     }
     if (this.socket) {
       try {
@@ -439,6 +419,13 @@ export class WhatsAppConnector {
       }
     }
 
+    // Skip protocol-only messages (key distribution without actual content)
+    const msgContent = extractMessageContent(msg.message) || msg.message
+    if (msgContent.senderKeyDistributionMessage && !msgContent.conversation && !msgContent.extendedTextMessage) {
+      // This is just a key distribution message, actual content will come separately
+      return
+    }
+    
     const content = this.extractTextContent(msg.message)
     const isFromMe = msg.key.fromMe || false
     
@@ -487,21 +474,21 @@ export class WhatsAppConnector {
 
     this.messageStore.add(waMessage)
 
-    // Cache stickers from incoming messages (async, non-blocking)
-    const normalized = extractMessageContent(msg.message) || msg.message
-    if (normalized.stickerMessage && !isFromMe) {
-      this.cacheSticker(msg, waMessage).catch((e) => {
-        console.warn('Failed to cache sticker:', e)
-      })
+    // Skip old messages from before startup (prevents processing backlog after being offline)
+    // Messages are still stored above for context, just not queued for activation
+    const messageAge = Date.now() - waMessage.timestamp.getTime()
+    if (messageAge > WhatsAppConnector.STARTUP_GRACE_PERIOD_MS) {
+      return
     }
 
     if (isFromMe) return
     if (!content) return
+    const normalized = extractMessageContent(msg.message) || msg.message
     const mentionCandidates = [
-      normalized.extendedTextMessage?.contextInfo?.mentionedJid,
-      normalized.imageMessage?.contextInfo?.mentionedJid,
-      normalized.videoMessage?.contextInfo?.mentionedJid,
-      normalized.documentMessage?.contextInfo?.mentionedJid,
+      normalized?.extendedTextMessage?.contextInfo?.mentionedJid,
+      normalized?.imageMessage?.contextInfo?.mentionedJid,
+      normalized?.videoMessage?.contextInfo?.mentionedJid,
+      normalized?.documentMessage?.contextInfo?.mentionedJid,
     ]
     const rawMentionedJids = mentionCandidates.find(
       (jids) => Array.isArray(jids) && jids.length > 0,
@@ -653,7 +640,11 @@ export class WhatsAppConnector {
       // Add <reply:@username> prefix like Discord does
       // This helps the LLM understand conversation threading
       // Use display names instead of phone numbers for better LLM understanding
+      // Re-extract text from rawMessage if stored content is empty (handles legacy cache)
       let content = message.content
+      if (!content && message.rawMessage) {
+        content = this.extractTextContent(message.rawMessage as proto.IMessage) || ''
+      }
       if (message.quotedMessageId && !message.isFromMe) {
         const quotedMsg = messageMap.get(message.quotedMessageId)
           || this.messageStore.getMessage(message.chatId, message.quotedMessageId)
@@ -1143,246 +1134,6 @@ export class WhatsAppConnector {
   }
 
   // ============================================================================
-  // Sticker Cache - Collects stickers from group chats for the agent to use
-  // ============================================================================
-
-  private loadStickerIndex(): void {
-    if (!existsSync(this.stickerIndexPath)) return
-    try {
-      const parsed = JSON.parse(readFileSync(this.stickerIndexPath, 'utf-8')) as Record<string, StickerIndexEntry>
-      for (const [key, value] of Object.entries(parsed)) {
-        if (value && typeof value.hash === 'string') {
-          this.stickerIndex.set(key, value)
-        }
-      }
-      console.log(`Loaded ${this.stickerIndex.size} cached stickers`)
-    } catch (error) {
-      console.warn('Failed to load sticker index:', error)
-    }
-  }
-
-  private saveStickerIndex(): void {
-    try {
-      mkdirSync(dirname(this.stickerIndexPath), { recursive: true })
-      const data = Object.fromEntries(this.stickerIndex)
-      writeFileSync(this.stickerIndexPath, JSON.stringify(data, null, 2))
-    } catch (error) {
-      console.warn('Failed to save sticker index:', error)
-    }
-  }
-
-  /**
-   * Cache a sticker from an incoming message
-   */
-  private async cacheSticker(msg: proto.IWebMessageInfo, waMessage: WhatsAppMessage): Promise<void> {
-    const normalized = extractMessageContent(msg.message || {}) || msg.message
-    const stickerMessage = normalized?.stickerMessage
-    if (!stickerMessage) return
-
-    try {
-      const stream = await downloadContentFromMessage(stickerMessage, 'sticker')
-      const buffer = await toBuffer(stream)
-      
-      const hash = createHash('sha256').update(buffer).digest('hex')
-      
-      // Check if already cached
-      if (this.stickerIndex.has(hash)) {
-        return
-      }
-      
-      const isAnimated = stickerMessage.isAnimated || false
-      const filename = `${hash}.webp`
-      const filepath = join(this.stickerCacheDir, filename)
-      
-      mkdirSync(this.stickerCacheDir, { recursive: true })
-      if (!existsSync(filepath)) {
-        writeFileSync(filepath, buffer)
-      }
-      
-      // Build context from surrounding messages
-      const context = this.buildStickerContext(waMessage.chatId, waMessage.id)
-      
-      const entry: StickerIndexEntry = {
-        hash,
-        filepath: filename,
-        sender: waMessage.sender,
-        senderName: waMessage.senderName,
-        chatId: waMessage.chatId,
-        timestamp: waMessage.timestamp.toISOString(),
-        isAnimated,
-        context,
-      }
-      
-      this.stickerIndex.set(hash, entry)
-      this.stickerIndexDirty = true
-      
-      console.log(`Cached sticker ${hash.slice(0, 8)}... from ${waMessage.senderName} (${isAnimated ? 'animated' : 'static'})`)
-    } catch (error) {
-      console.warn('Failed to cache sticker:', error)
-    }
-  }
-
-  /**
-   * Build context string for a sticker (surrounding messages)
-   */
-  private buildStickerContext(chatId: string, stickerMessageId: string): string {
-    const messages = this.messageStore.getMessages(chatId, 50)
-    const idx = messages.findIndex(m => m.id === stickerMessageId)
-    if (idx < 0) return ''
-    
-    // Get 3 messages before and 1 after
-    const start = Math.max(0, idx - 3)
-    const end = Math.min(messages.length, idx + 2)
-    const contextMessages = messages.slice(start, end)
-    
-    return contextMessages
-      .filter(m => m.id !== stickerMessageId && m.content)
-      .map(m => `${m.senderName}: ${m.content.slice(0, 100)}`)
-      .join('\n')
-  }
-
-  /**
-   * Get all cached stickers with metadata
-   */
-  getStickers(): CachedSticker[] {
-    const stickers: CachedSticker[] = []
-    for (const entry of this.stickerIndex.values()) {
-      stickers.push({
-        hash: entry.hash,
-        filepath: join(this.stickerCacheDir, entry.filepath),
-        sender: entry.sender,
-        senderName: entry.senderName,
-        chatId: entry.chatId,
-        timestamp: new Date(entry.timestamp),
-        isAnimated: entry.isAnimated,
-        context: entry.context,
-        description: entry.description,
-      })
-    }
-    // Sort by timestamp, newest first
-    return stickers.sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
-  }
-
-  /**
-   * Get a sticker by hash
-   */
-  getSticker(hash: string): CachedSticker | undefined {
-    const entry = this.stickerIndex.get(hash)
-    if (!entry) return undefined
-    
-    return {
-      hash: entry.hash,
-      filepath: join(this.stickerCacheDir, entry.filepath),
-      sender: entry.sender,
-      senderName: entry.senderName,
-      chatId: entry.chatId,
-      timestamp: new Date(entry.timestamp),
-      isAnimated: entry.isAnimated,
-      context: entry.context,
-      description: entry.description,
-    }
-  }
-
-  /**
-   * Update a sticker's description
-   */
-  setStickerDescription(hash: string, description: string): boolean {
-    const entry = this.stickerIndex.get(hash)
-    if (!entry) return false
-    
-    entry.description = description
-    this.stickerIndexDirty = true
-    this.saveStickerIndex()
-    return true
-  }
-
-  /**
-   * Get stickers that need descriptions
-   */
-  getStickersNeedingDescription(): CachedSticker[] {
-    return this.getStickers().filter(s => !s.description)
-  }
-
-  /**
-   * Send a sticker by hash
-   */
-  async sendSticker(
-    channelId: string,
-    stickerHash: string,
-    replyToMessageId?: string
-  ): Promise<string[]> {
-    if (!this.socket) throw new Error('WhatsApp not connected')
-    
-    const sticker = this.getSticker(stickerHash)
-    if (!sticker) {
-      throw new Error(`Sticker not found: ${stickerHash}`)
-    }
-    
-    if (!existsSync(sticker.filepath)) {
-      throw new Error(`Sticker file not found: ${sticker.filepath}`)
-    }
-    
-    await this.delay(this.config.rateLimiting.minDelayMs)
-    
-    const buffer = readFileSync(sticker.filepath)
-    
-    const quoted = replyToMessageId 
-      ? await this.getQuotedMessage(channelId, replyToMessageId)
-      : undefined
-    
-    const result = await retryWhatsApp(async () => {
-      return this.socket!.sendMessage(channelId, {
-        sticker: buffer,
-        isAnimated: sticker.isAnimated,
-      }, quoted ? { quoted } : undefined)
-    })
-    
-    if (result?.key?.id) {
-      const botPhone = this.getBotUserId() || ''
-      const waMessage: WhatsAppMessage = {
-        id: result.key.id,
-        chatId: channelId,
-        sender: this.getBotJid(),
-        senderName: botPhone || 'Assistant',
-        senderPhone: botPhone,
-        content: `[Sticker: ${stickerHash.slice(0, 8)}...]`,
-        timestamp: new Date(),
-        isFromMe: true,
-      }
-      this.messageStore.add(waMessage)
-    }
-    
-    return result?.key?.id ? [result.key.id] : []
-  }
-
-  /**
-   * Send a sticker from a file path or buffer
-   */
-  async sendStickerFromFile(
-    channelId: string,
-    source: string | Buffer,
-    replyToMessageId?: string
-  ): Promise<string[]> {
-    if (!this.socket) throw new Error('WhatsApp not connected')
-    
-    await this.delay(this.config.rateLimiting.minDelayMs)
-    
-    const buffer = typeof source === 'string' ? readFileSync(source) : source
-    
-    const quoted = replyToMessageId 
-      ? await this.getQuotedMessage(channelId, replyToMessageId)
-      : undefined
-    
-    const result = await retryWhatsApp(async () => {
-      return this.socket!.sendMessage(channelId, {
-        sticker: buffer,
-      }, quoted ? { quoted } : undefined)
-    })
-    
-    return result?.key?.id ? [result.key.id] : []
-  }
-
-  // ============================================================================
   // Name Cache - Maps phone/JID to display names for better LLM context
   // ============================================================================
 
@@ -1637,13 +1388,15 @@ export class WhatsAppConnector {
         return phone && chunk.includes(`@${phone}`)
       })
       
-      const quoted = (replyToMessageId && i === 0) 
+      const quotedBase = (replyToMessageId && i === 0) 
         ? await this.getQuotedMessage(channelId, replyToMessageId)
         : undefined
       
-      console.log(`[sendMessage] Chunk ${i}, quoted=${!!quoted}, chunkMentions=${chunkMentions.length}`)
+      console.log(`[sendMessage] Chunk ${i}, quoted=${!!quotedBase}, chunkMentions=${chunkMentions.length}`)
       
       const result = await retryWhatsApp(async () => {
+        // Clone quoted inside retry loop - Baileys mutates the object making properties readonly
+        const quoted = quotedBase ? JSON.parse(JSON.stringify(quotedBase)) as typeof quotedBase : undefined
         return this.socket!.sendMessage(
           channelId,
           {
@@ -1698,13 +1451,15 @@ export class WhatsAppConnector {
     // Resolve mentions in caption
     const { text: resolvedCaption, mentions } = this.resolveMentionsForOutgoing(content, channelId)
 
-    const quoted = replyToMessageId 
+    const quotedBase = replyToMessageId 
       ? await this.getQuotedMessage(channelId, replyToMessageId)
       : undefined
-    const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined
 
     // Send as document with text content converted to Buffer
     const result = await retryWhatsApp(async () => {
+      // Clone quoted inside retry loop - Baileys mutates the object making properties readonly
+      const quoted = quotedBase ? JSON.parse(JSON.stringify(quotedBase)) as typeof quotedBase : undefined
+      const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined
       return this.socket!.sendMessage(channelId, {
         document: Buffer.from(attachment.content, 'utf-8'),
         fileName: attachment.name,
@@ -1750,12 +1505,14 @@ export class WhatsAppConnector {
     const isVideo = attachment.contentType.startsWith('video/')
     const isAudio = attachment.contentType.startsWith('audio/')
 
-    const quoted = replyToMessageId 
+    const quotedBase = replyToMessageId 
       ? await this.getQuotedMessage(channelId, replyToMessageId)
       : undefined
-    const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined
 
     const result = await retryWhatsApp(async () => {
+      // Clone quoted inside retry loop - Baileys mutates the object making properties readonly
+      const quoted = quotedBase ? JSON.parse(JSON.stringify(quotedBase)) as typeof quotedBase : undefined
+      const options: MiscMessageGenerationOptions | undefined = quoted ? { quoted } : undefined
       if (isImage) {
         return this.socket!.sendMessage(channelId, {
           image: attachment.data,
@@ -1795,10 +1552,14 @@ export class WhatsAppConnector {
     }
 
     console.log(`[getQuotedMessage] Found message to quote: ${messageId}, content: ${msg.content?.substring(0, 50)}, hasRaw: ${!!msg.rawMessage}`)
-    
-    // Use the raw message if available for proper quoting
+
+    // Clone the raw message to avoid readonly property errors
+    // Protobuf objects from the message store are immutable, so we need to create a mutable copy
     const messageContent = msg.rawMessage as proto.IMessage | undefined
-    
+    const clonedMessage = messageContent
+      ? JSON.parse(JSON.stringify(messageContent)) as proto.IMessage
+      : { conversation: msg.content || '' }
+
     return {
       key: {
         remoteJid: chatId,
@@ -1806,7 +1567,7 @@ export class WhatsAppConnector {
         fromMe: msg.isFromMe,
         participant: msg.sender, // Include sender for group messages
       },
-      message: messageContent || { conversation: msg.content || '' }
+      message: clonedMessage
     }
   }
 

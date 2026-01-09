@@ -2,6 +2,18 @@
  * WhatsApp Bot - AgentLoop entry point
  */
 
+// Suppress noisy libsignal session logs
+const originalConsoleInfo = console.info
+console.info = (...args: unknown[]) => {
+  const first = args[0]
+  if (typeof first === 'string' && first.startsWith('Closing session')) return
+  if (first && typeof first === 'object' && 'toString' in first) {
+    const str = String(first)
+    if (str.includes('SessionEntry')) return
+  }
+  originalConsoleInfo.apply(console, args)
+}
+
 import { existsSync } from 'fs'
 import { dirname, join, resolve } from 'path'
 import { fileURLToPath, pathToFileURL } from 'url'
@@ -249,7 +261,7 @@ async function main() {
     }
 
     const shutdown = async (signal: string) => {
-      logger.info({ signal }, 'Shutting down')
+      logger.debug({ signal }, 'Shutting down')
 
       agentLoop.stop()
       if (apiServer) {
